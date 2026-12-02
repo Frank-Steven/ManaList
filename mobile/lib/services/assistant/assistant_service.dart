@@ -8,6 +8,7 @@ import '../../models/conversation.dart';
 import '../app_log.dart';
 import '../context_window.dart';
 import '../database.dart';
+import '../library_file_service.dart';
 import 'assistant_client.dart';
 import 'image_encoder.dart';
 import 'models.dart';
@@ -139,6 +140,15 @@ class AssistantTurnHandle {
 
   final _controller = StreamController<AssistantEvent>.broadcast();
 
+  /// 已流出事件的历史缓冲（2026-12 状态根治）：[events] 是 broadcast 流
+  /// 不回放，页面退订期间流出的正文/工具块只存在于本缓冲；页面重新订阅前
+  /// 先回放它重建流式区（修复「切换对话再切回来，正在输出的内容消失」）。
+  final List<AssistantEvent> _history = [];
+
+  /// 截至目前已流出的全部事件（正文/思考增量已与同段上一条合并，
+  /// 长度只随分段数增长，不随 token 数膨胀）。
+  List<AssistantEvent> get eventHistory => List.unmodifiable(_history);
+
   /// 流式事件（broadcast：页面开关随意订阅/退订，不影响 pump）。
   Stream<AssistantEvent> get events => _controller.stream;
 
@@ -178,6 +188,18 @@ class AssistantTurnHandle {
         phase.value = TurnPhase.error;
       default:
         break;
+    }
+    // 历史缓冲：正文/思考增量是「截至目前全量」的累计值，与同段上一条
+    // 合并（保留最新），其余事件按序追加。
+    final last = _history.isEmpty ? null : _history.last;
+    if (ev is AssistantTextDelta && last is AssistantTextDelta) {
+      _history[_history.length - 1] = ev;
+    } else if (ev is AssistantThinkingDelta &&
+        last is AssistantThinkingDelta &&
+        last.section == ev.section) {
+      _history[_history.length - 1] = ev;
+    } else {
+      _history.add(ev);
     }
     if (!_closed) _controller.add(ev);
   }
@@ -258,6 +280,34 @@ class AssistantService {
     if (await db.getConversationById(conv.id) == null) {
       await db.insertConversation(conv);
     }
+  }
+
+  /// 删除对话的**唯一入口**（2026-12 状态根治；chat_page 顶栏与对话列表
+  /// 菜单共用，禁止各写一份）：取消在途回合 → 删对话（提案保留、归属置
+  /// null）→ 清理不再被引用的对话内图片 → 通知提案归属变化。
+  Future<void> deleteConversation(String conversationId) async {
+    final db = AppDatabase.instance;
+    cancelTurn(conversationId);
+    // v17：先收集对话引用的文件附件，删对话后清理不再被引用的对话内图片
+    final fileIds = await db.conversationFileAttachmentIds(conversationId);
+    await db.deleteConversation(conversationId);
+    await LibraryFileService.instance.deleteUnreferencedHiddenFiles(fileIds);
+    // 提案的 conversation_id 被置 null（保留在待确认区）：归属/角标变化。
+    ProposalService.instance.notifyProposalsChanged();
+  }
+
+  /// 删除对话的确认文案（2026-12，用户要求）：有待确认提案时明确告知
+  /// 数量与去向（提案保留在待确认区），不再一句「会保留」带过。
+  Future<String> conversationDeletionMessage(Conversation conv) async {
+    final proposals =
+        await AppDatabase.instance.proposalsForConversation(conv.id);
+    final pending =
+        proposals.where((p) => p.status == ProposalStatus.pending).length;
+    if (pending > 0) {
+      return '删除「${conv.title}」？该对话有 $pending 条待确认提案，'
+          '删除后提案保留在待确认区（来源显示为已删除对话）。';
+    }
+    return '删除「${conv.title}」？其待确认提案会保留在待确认区。';
   }
 
   // ---- 附件展开（design-v3 §3.6：请求前展开为上下文块） ----
@@ -481,6 +531,8 @@ class AssistantService {
     ];
     if (batchIds.isNotEmpty) {
       await db.rejectPendingProposalsByBatchIds(batchIds);
+      // 批量撤销也是提案状态变化：通知各监听方（对话页托盘/列表角标/待确认区）
+      ProposalService.instance.notifyProposalsChanged();
     }
     await db.deleteChatMessages([for (final m in doomed) m.id]);
     await db.touchConversation(conversationId);

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../services/app_ui_state.dart';
 import '../../services/database.dart';
+import 'archived_tasks_page.dart';
 import 'task_dependency_graph_page.dart';
 import 'task_list_view.dart';
 import 'task_schedule_view.dart';
@@ -141,6 +142,17 @@ class TasksPageState extends State<TasksPage>
       appBar: AppBar(
         title: const Text('任务'),
         actions: [
+          // 已归档（2026-12，用户定稿）：列表视图不再内嵌「已归档」页签，
+          // 已归档任务收进独立页面；返回后刷新（取出/删除会改状态）。
+          IconButton(
+            tooltip: '已归档',
+            icon: const Icon(Icons.inventory_2_outlined),
+            onPressed: () async {
+              await Navigator.of(context).push(MaterialPageRoute(
+                  builder: (_) => const ArchivedTasksPage()));
+              await reload();
+            },
+          ),
           // 依赖关系图（v18）：整图浏览任务依赖；点节点回列表定位高亮
           IconButton(
             tooltip: '依赖关系图',

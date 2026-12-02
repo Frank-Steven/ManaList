@@ -71,3 +71,44 @@ Map<String, int> dependencyLayers(
   }
   return layers;
 }
+
+/// 阻塞判定（2026-12 列表排序）：依赖总数 > 已完成依赖数 = 还有依赖没完成，
+/// 该任务尚不可开始（列表里标灰）。数据来自 AppDatabase.getDependencyProgress()。
+Set<String> blockedTaskIds(Map<String, (int, int)> progress) => {
+      for (final e in progress.entries)
+        if (e.value.$2 > e.value.$1) e.key,
+    };
+
+/// 任务列表的活动任务排序（2026-12，用户定稿）：
+/// 组序 = 优先级红 > 黄 > 绿 > **阻塞灰**（有未完成依赖的任务沉到三色之下，
+/// 优先级色点由 UI 渲染为灰）；组内按依赖拓扑序（被依赖者排前，复用
+/// [dependencyLayers] 最长路径分层，环防御一致），同层保持传入相对顺序
+/// （稳定排序，不破坏时间序）。已完成/已归档不进本函数（调用方另行拼接）。
+List<Task> sortTasksForList(List<Task> tasks,
+    Iterable<(String, String)> edges, Set<String> blocked) {
+  final ids = tasks.map((t) => t.id).toSet();
+  final relevant = [
+    for (final (t, d) in edges)
+      if (ids.contains(t) && ids.contains(d)) (t, d),
+  ];
+  final layers = dependencyLayers(ids, relevant);
+  int groupOf(Task t) {
+    if (blocked.contains(t.id)) return 3;
+    return switch (t.priority) {
+      TaskPriority.important => 0,
+      TaskPriority.normal => 1,
+      _ => 2,
+    };
+  }
+
+  // 带原始下标的稳定排序：同组同层保持传入顺序
+  final indexed = [for (var i = 0; i < tasks.length; i++) (i, tasks[i])];
+  indexed.sort((a, b) {
+    final ga = groupOf(a.$2), gb = groupOf(b.$2);
+    if (ga != gb) return ga - gb;
+    final la = layers[a.$2.id] ?? 0, lb = layers[b.$2.id] ?? 0;
+    if (la != lb) return la - lb;
+    return a.$1 - b.$1;
+  });
+  return [for (final e in indexed) e.$2];
+}

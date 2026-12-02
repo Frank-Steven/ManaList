@@ -36,7 +36,21 @@ class _ApprovalsPageState extends State<ApprovalsPage> {
   @override
   void initState() {
     super.initState();
+    // 2026-12 状态根治：提案状态全局通知——任何页面/回合产生的状态变化
+    // （新提案、审批、拒绝、撤销、重提）都刷新本页，不再只在自己操作后 reload。
+    ProposalService.instance.proposalsVersion.addListener(_onProposalsChange);
     _reload();
+  }
+
+  @override
+  void dispose() {
+    ProposalService.instance.proposalsVersion
+        .removeListener(_onProposalsChange);
+    super.dispose();
+  }
+
+  void _onProposalsChange() {
+    if (mounted) _reload();
   }
 
   Future<void> _reload() async {

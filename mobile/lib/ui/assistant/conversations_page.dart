@@ -7,8 +7,8 @@ import '../../models/conversation.dart';
 import '../../services/ai_client.dart';
 import '../../services/assistant/assistant_client.dart';
 import '../../services/assistant/assistant_service.dart';
+import '../../services/assistant/proposal_service.dart';
 import '../../services/database.dart';
-import '../../services/library_file_service.dart';
 import 'approvals_page.dart';
 import 'demo/assistant_components_demo_page.dart';
 import 'chat_page.dart';
@@ -121,6 +121,7 @@ class ConversationsPage extends StatefulWidget {
     this.embedded = false,
     this.onSelect,
     this.onNewConversation,
+    this.onConversationDeleted,
   });
 
   /// 内嵌为 Drawer 内容（见类注释）。
@@ -132,6 +133,10 @@ class ConversationsPage extends StatefulWidget {
 
   /// 内嵌模式：请求新建对话（由容器建内存草稿并切换）。
   final VoidCallback? onNewConversation;
+
+  /// 某对话被删除后回调（2026-12，用户要求）：容器据此处理「被删对话正被
+  /// 打开」的情形——移除其打开状态并切到新对话；null = 仅刷新本列表。
+  final void Function(Conversation conv)? onConversationDeleted;
 
   @override
   State<ConversationsPage> createState() => ConversationsPageState();
@@ -178,17 +183,26 @@ class ConversationsPageState extends State<ConversationsPage> {
     super.initState();
     // 在途回合的开始/阶段变化/结束都会 bump turnsVersion
     AssistantService.instance.turnsVersion.addListener(_onTurnsChange);
+    // 2026-12 状态根治：提案状态全局通知——任何页面审批/拒绝/新提案后，
+    // 列表的「N 项待你审批」角标都要跟着变（原先只在本页操作后 reload）。
+    ProposalService.instance.proposalsVersion.addListener(_onProposalsChange);
     reload();
   }
 
   @override
   void dispose() {
     AssistantService.instance.turnsVersion.removeListener(_onTurnsChange);
+    ProposalService.instance.proposalsVersion
+        .removeListener(_onProposalsChange);
     _reloadSerial++; // 让在途请求失效
     _loadingTimer?.cancel();
     _ticker?.cancel();
     _searchCtrl.dispose();
     super.dispose();
+  }
+
+  void _onProposalsChange() {
+    if (mounted) reload();
   }
 
   void _onTurnsChange() {
@@ -370,11 +384,15 @@ class ConversationsPageState extends State<ConversationsPage> {
   }
 
   Future<bool> _confirmDelete(Conversation conv) async {
+    // 2026-12（用户要求）：有待确认提案时确认文案要明确数量与去向。
+    final message =
+        await AssistantService.instance.conversationDeletionMessage(conv);
+    if (!mounted) return false;
     final confirm = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('删除对话'),
-        content: Text('删除「${conv.title}」？其待确认提案会保留在待确认区。'),
+        content: Text(message),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(context).pop(false),
@@ -395,11 +413,10 @@ class ConversationsPageState extends State<ConversationsPage> {
   }
 
   Future<void> _deleteConfirmed(Conversation conv) async {
-    // v17：先收集对话引用的文件附件，删对话后清理不再被引用的对话内图片
-    final fileIds =
-        await AppDatabase.instance.conversationFileAttachmentIds(conv.id);
-    await AppDatabase.instance.deleteConversation(conv.id);
-    await LibraryFileService.instance.deleteUnreferencedHiddenFiles(fileIds);
+    // 删除走服务侧唯一入口（取消在途回合 + 清理对话内图片 + 提案归属通知）
+    await AssistantService.instance.deleteConversation(conv.id);
+    // 2026-12（用户要求）：被删对话正被打开时，容器要移除其打开状态并开新对话。
+    widget.onConversationDeleted?.call(conv);
     await reload();
   }
 

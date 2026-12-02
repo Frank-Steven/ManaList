@@ -90,6 +90,15 @@ class AssistantHomePageState extends State<AssistantHomePage> {
           embedded: true,
           onSelect: _switchTo,
           onNewConversation: _newConversation,
+          // 2026-12（用户要求）：在对话列表里删除的若是当前打开的对话，
+          // 移除其打开状态并切到新的草稿对话（与顶栏删除同一路径）。
+          onConversationDeleted: (conv) {
+            if (conv.id == _current.id) {
+              _onDeleted();
+            } else {
+              unawaitedReload();
+            }
+          },
         ),
       ),
     );

@@ -71,6 +71,10 @@ class TaskTile extends StatelessWidget {
   final bool archived;
   final bool recent;
 
+  /// 阻塞态（2026-12 依赖排序）：有未完成依赖的任务优先级点渲染为灰色
+  /// （排在三色之下）；无依赖或依赖已全部完成的任务保持优先级色。
+  final bool blocked;
+
   /// 依赖进度（done, total）（v18 依赖任务）：行尾显示「已完成依赖数/总数」。
   final (int, int)? progress;
 
@@ -98,6 +102,7 @@ class TaskTile extends StatelessWidget {
     required this.task,
     this.archived = false,
     this.recent = false,
+    this.blocked = false,
     this.progress,
     this.selected = false,
     required this.onTap,
@@ -131,6 +136,9 @@ class TaskTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final done = task.status == TaskStatus.done;
+    // 已归档行（2026-12）：调用方标记或任务自身状态都算——标题划线 +
+    // 「已归档」灰 chip + 不显示完成勾选（与甘特底部列表的展示口径一致）。
+    final archivedRow = archived || task.status == TaskStatus.archived;
     final progressValue = progress;
     return Container(
       color: selected ? scheme.secondaryContainer.withValues(alpha: 0.5) : null,
@@ -161,7 +169,10 @@ class TaskTile extends StatelessWidget {
                 height: 8,
                 decoration: BoxDecoration(
                   shape: BoxShape.circle,
-                  color: taskPriorityDotColor(task.priority),
+                  // 阻塞（有未完成依赖）的任务标灰，排在三色之下（2026-12）
+                  color: blocked
+                      ? scheme.outline
+                      : taskPriorityDotColor(task.priority),
                 ),
               ),
               const SizedBox(width: 10),
@@ -177,14 +188,30 @@ class TaskTile extends StatelessWidget {
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
-                              decoration:
-                                  done ? TextDecoration.lineThrough : null,
+                              decoration: done || archivedRow
+                                  ? TextDecoration.lineThrough
+                                  : null,
                               color: done ? scheme.onSurfaceVariant : null,
                             ),
                           ),
                         ),
                         const SizedBox(width: 6),
                         _scaleChip(context),
+                        if (archivedRow) ...[
+                          const SizedBox(width: 6),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 5, vertical: 1),
+                            decoration: BoxDecoration(
+                              color: scheme.surfaceContainerHighest,
+                              borderRadius: BorderRadius.circular(4),
+                            ),
+                            child: Text('已归档',
+                                style: TextStyle(
+                                    fontSize: 10,
+                                    color: scheme.onSurfaceVariant)),
+                          ),
+                        ],
                         if (recent) ...[
                           const SizedBox(width: 6),
                           Container(
@@ -244,7 +271,7 @@ class TaskTile extends StatelessWidget {
                       size: 20, color: scheme.onSurfaceVariant),
                 ),
               // 完成勾选统一在行尾（2026-11-01：原在行首，与多选勾选挤在一起）
-              if (!archived) ...[
+              if (!archivedRow) ...[
                 const SizedBox(width: 4),
                 GestureDetector(
                   onTap: onToggleDone,

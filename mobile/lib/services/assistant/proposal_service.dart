@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:uuid/uuid.dart';
 
 import '../../models/message.dart';
@@ -52,6 +53,15 @@ class ProposalService {
 
   static const _uuid = Uuid();
 
+  /// 提案状态任何变化（创建/审批/拒绝/撤销/重提/批量撤销/删除对话归属变更）
+  /// 都 +1（2026-12 状态根治）：对话页托盘、对话列表角标、待确认区统一
+  /// 监听它刷新，不再依赖「自己操作完才 reload」的局部同步——那是
+  /// 「聊天页与对话列表提案状态不同步」的结构性根因。
+  final ValueNotifier<int> proposalsVersion = ValueNotifier(0);
+
+  /// 所有改动提案状态的写路径收尾都必须调用（见字段注释）。
+  void notifyProposalsChanged() => proposalsVersion.value++;
+
   /// 提案 id（去重键的落库形式，details §2.3）。
   static String proposalIdFor(String batchId, int blockIndex) =>
       '${batchId}_b$blockIndex';
@@ -104,6 +114,8 @@ class ProposalService {
           args: args,
           selectedMessageIds: selectedMessageIds,
         );
+        // triage 子提案直接落库（inbox_triage.dart），这里统一发变更通知
+        notifyProposalsChanged();
         return ReadToolResult(summary);
       }
       // 只读工具：无需审批，直接执行，结果由上层回注对话。
@@ -130,6 +142,7 @@ class ProposalService {
       createdAt: DateTime.now().millisecondsSinceEpoch,
     );
     await db.insertProposal(proposal);
+    notifyProposalsChanged();
     return ProposalCreated(proposal);
   }
 

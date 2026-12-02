@@ -104,4 +104,70 @@ void main() {
       expect(layers['a'], 0);
     });
   });
+
+  group('blockedTaskIds（2026-12 阻塞灰判定）', () {
+    test('依赖未完成 = 阻塞；依赖全部完成或无依赖 = 不阻塞', () {
+      final blocked = blockedTaskIds({
+        'p1': (2, 3), // 3 个依赖只完成 2 个 → 阻塞
+        'p2': (1, 1), // 全部完成 → 不阻塞
+        'p3': (0, 1), // 一个都没完成 → 阻塞
+      });
+      expect(blocked, {'p1', 'p3'});
+    });
+
+    test('空进度 = 无人阻塞', () {
+      expect(blockedTaskIds(const {}), isEmpty);
+    });
+  });
+
+  group('sortTasksForList（2026-12 列表排序：红>黄>绿>阻塞灰，组内拓扑序）', () {
+    Task p(String id, String priority) => Task(
+        id: id, title: id, kind: TaskKind.point, priority: priority,
+        status: TaskStatus.active, createdAt: 0, updatedAt: 0);
+
+    test('组序：红 > 黄 > 绿 > 阻塞灰；阻塞无视优先级沉底', () {
+      final sorted = sortTasksForList([
+        p('green', TaskPriority.minor),
+        p('blocked-red', TaskPriority.important),
+        p('red', TaskPriority.important),
+        p('yellow', TaskPriority.normal),
+      ], const <(String, String)>[], {'blocked-red'});
+      expect(sorted.map((t) => t.id).toList(),
+          ['red', 'yellow', 'green', 'blocked-red']);
+    });
+
+    test('同优先级组内按依赖拓扑序：被依赖者排前', () {
+      // a 依赖 b：同色时 b 必须排在 a 前面
+      final sorted = sortTasksForList(
+          [p('a', TaskPriority.normal), p('b', TaskPriority.normal)],
+          [('a', 'b')],
+          const {});
+      expect(sorted.map((t) => t.id).toList(), ['b', 'a']);
+    });
+
+    test('拓扑序不破坏组序：被依赖的低优先级仍排在高优先级之后', () {
+      // a（红）依赖 b（绿）：组序优先，a 仍在前；但阻塞灰组内 topo 生效
+      final sorted = sortTasksForList(
+          [p('a', TaskPriority.important), p('b', TaskPriority.minor)],
+          [('a', 'b')],
+          const {});
+      expect(sorted.map((t) => t.id).toList(), ['a', 'b']);
+    });
+
+    test('同组同层保持传入相对顺序（稳定排序）', () {
+      final sorted = sortTasksForList(
+          [p('x', TaskPriority.normal), p('y', TaskPriority.normal)],
+          const <(String, String)>[],
+          const {});
+      expect(sorted.map((t) => t.id).toList(), ['x', 'y']);
+    });
+
+    test('两端不全的边忽略；环数据不死循环', () {
+      final sorted = sortTasksForList(
+          [p('a', TaskPriority.normal), p('b', TaskPriority.normal)],
+          [('a', 'b'), ('b', 'a'), ('a', 'ghost')],
+          const {});
+      expect(sorted.map((t) => t.id).toSet(), {'a', 'b'});
+    });
+  });
 }

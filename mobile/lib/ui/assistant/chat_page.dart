@@ -14,6 +14,7 @@ import '../../services/app_log.dart';
 import '../../services/ai_client.dart';
 import '../../services/assistant/assistant_client.dart';
 import '../../services/assistant/proposal_executor.dart';
+import '../../services/assistant/proposal_service.dart';
 import '../../services/database.dart';
 import '../../services/library_file_service.dart';
 import '../../services/context_window.dart';
@@ -300,6 +301,9 @@ class ChatPageState extends State<ChatPage> {
     _reload();
     // task-50：模型名称异步解析，不阻塞首帧
     unawaited(_refreshModelDisplayName());
+    // 2026-12 状态根治：提案状态全局通知（他处审批/拒绝/新提案也要刷新托盘）
+    ProposalService.instance.proposalsVersion
+        .addListener(_onProposalsChanged);
     // 多 Agent 并行：离开页面回合不死，回来时重新接上在途回合
     final active =
         AssistantService.instance.turnOf(widget.conversation.id);
@@ -308,12 +312,20 @@ class ChatPageState extends State<ChatPage> {
 
   @override
   void dispose() {
+    ProposalService.instance.proposalsVersion
+        .removeListener(_onProposalsChanged);
     // 只退订，不取消回合（服务自持 pump；要取消用停止按钮）
     _turnSub?.cancel();
     _statusTimer?.cancel();
     _input.dispose();
     _scroll.dispose();
     super.dispose();
+  }
+
+  /// 提案状态全局变化（2026-12 状态根治）：任何页面的审批/拒绝/撤销/新提案
+  /// 都会走到这里，本页不再只在自己操作后才刷新（托盘/内联计数才不会脱节）。
+  void _onProposalsChanged() {
+    if (mounted) unawaited(_reload());
   }
 
   /// 供容器（助理主页 / HomeShell 切页）刷新：消息、草稿附件、提案全量重拉。
@@ -766,12 +778,15 @@ class ChatPageState extends State<ChatPage> {
 
   Future<void> _deleteConversation() async {
     if (_busy) return;
+    // 2026-12（用户要求）：有待确认提案时确认文案要明确数量与去向。
+    final message = await AssistantService.instance
+        .conversationDeletionMessage(_conversation);
+    if (!mounted) return;
     final confirm = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
         title: const Text('删除对话'),
-        content:
-            Text('删除「${_conversation.title}」？其待确认提案会保留在待确认区。'),
+        content: Text(message),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(dialogContext).pop(false),
@@ -785,11 +800,8 @@ class ChatPageState extends State<ChatPage> {
       ),
     );
     if (confirm != true || !mounted) return;
-    // v17：先收集对话引用的文件附件，删对话后清理不再被引用的对话内图片
-    final fileIds = await AppDatabase.instance
-        .conversationFileAttachmentIds(_conversation.id);
-    await AppDatabase.instance.deleteConversation(_conversation.id);
-    await LibraryFileService.instance.deleteUnreferencedHiddenFiles(fileIds);
+    // 删除走服务侧唯一入口（取消在途回合 + 清理对话内图片 + 提案归属通知）
+    await AssistantService.instance.deleteConversation(_conversation.id);
     if (!mounted) return;
     // §5.1 主页模式没有可 pop 的路由：由容器切换到新建草稿。
     if (widget.onDeleted != null) {
@@ -807,7 +819,60 @@ class ChatPageState extends State<ChatPage> {
     _phase = handle.phase.value;
     handle.phase.addListener(_onTurnPhaseChanged);
     _startStatusTimer();
+    // 2026-12 状态根治：订阅新事件之前，先把服务侧已流出的事件历史
+    // 回放一遍——broadcast 流不回放，离开页面期间的正文/工具块只存在
+    // 服务侧缓冲里；不回放则切回页面时流式区从空白重来
+    // （「切换对话再切回来，正在输出的内容消失」的根因）。
+    _replayTurnHistory(handle.eventHistory);
     _turnSub = handle.events.listen(_onTurnEvent);
+  }
+
+  /// 回放服务侧事件历史重建流式分段：逐事件做与 [_onTurnEvent] 相同的
+  /// 状态变更，但不发 setState 风暴（末尾一次刷新 + 按需一次重载）。
+  void _replayTurnHistory(List<AssistantEvent> history) {
+    if (history.isEmpty) return;
+    var needsReload = false;
+    for (final ev in history) {
+      switch (ev) {
+        case AssistantTurnStarted():
+          _completedToolSteps = 0;
+          needsReload = true;
+        case AssistantThinkingDelta():
+          _updateThinkingSegment(ev);
+        case AssistantTextDelta():
+          _updateTextSegment(ev.fullText);
+        case AssistantToolBlockStarted():
+          _sealTextSegment();
+          _segments.add(ChatStreamSegment(
+              kind: ChatStreamSegmentKind.tool, startedAt: DateTime.now())
+            ..blockIndex = ev.index);
+        case AssistantProposalCreated():
+          _settleToolSegment(
+            index: _blockIndexOfProposal(ev.proposal),
+            toolName: ev.proposal.tool,
+            summary: ev.proposal.summary,
+            status: '待确认',
+          );
+          needsReload = true;
+        case AssistantToolMessage():
+          final failed = ev.content.startsWith('一个动作未能理解');
+          if (!failed) _completedToolSteps++;
+          _settleToolSegment(
+            index: ev.blockIndex,
+            status: failed ? '未能理解，已跳过' : '已回注',
+            detail: ev.content,
+            failed: failed,
+          );
+          needsReload = true;
+        case AssistantTurnError():
+          _errorText = ev.message;
+        case AssistantTurnDone():
+          break; // 在途回合的历史不含 done（结束后已从在途表移除）；防御性忽略
+      }
+    }
+    setState(() {});
+    if (needsReload) unawaited(_reload());
+    _scrollToBottom();
   }
 
   /// 阶段变化 → 主进行态条文案（ValueNotifier 回调，可能在 build 之外）。

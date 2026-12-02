@@ -69,6 +69,8 @@ class ProposalExecutor {
       return const ProposalExecution(
           false, '提案已被其它执行者接管（状态已变更），本次不重复执行');
     }
+    // pending→approved 也是状态变化（2026-12 状态根治：全局通知，下同）
+    ProposalService.instance.notifyProposalsChanged();
     // R03③（task-110）：执行 + 收尾共用一条路径（approve 与 recover 都走这里）
     return _runApproved(proposal);
   }
@@ -99,6 +101,7 @@ class ProposalExecutor {
       final exec = ProposalExecution(false, supersededReason);
       await db.completeProposal(proposalId, ProposalStatus.superseded,
           resultMessage: _resultMessage(proposal, exec));
+      ProposalService.instance.notifyProposalsChanged();
       return exec;
     }
 
@@ -129,6 +132,7 @@ class ProposalExecutor {
         undo: () => undoApplied(proposalId),
       );
     }
+    ProposalService.instance.notifyProposalsChanged();
     return exec;
   }
 
@@ -143,6 +147,7 @@ class ProposalExecutor {
       resultMessage: _resultMessage(proposal, exec),
       conversationId: proposal.conversationId,
     );
+    ProposalService.instance.notifyProposalsChanged();
     return exec;
   }
 
@@ -184,6 +189,7 @@ class ProposalExecutor {
             resultMessage: await _resultForRecovery(proposal, exec),
             conversationId: proposal.conversationId,
           );
+          ProposalService.instance.notifyProposalsChanged();
           continue;
         }
         await _runApproved(proposal);
@@ -303,12 +309,17 @@ class ProposalExecutor {
       status: ProposalStatus.pending,
       createdAt: proposal.createdAt,
     ));
+    ProposalService.instance.notifyProposalsChanged();
     return true;
   }
 
   /// 拒绝一条 pending 提案。
-  Future<bool> reject(String proposalId) =>
-      AppDatabase.instance.transitionProposal(proposalId, ProposalStatus.rejected);
+  Future<bool> reject(String proposalId) async {
+    final ok = await AppDatabase.instance
+        .transitionProposal(proposalId, ProposalStatus.rejected);
+    if (ok) ProposalService.instance.notifyProposalsChanged();
+    return ok;
+  }
 
   /// 撤销一条已应用（applied）的提案：按 `_undo` 快照投递逆 op
   /// （逆操作进 op_log，actor=user——撤销动作由人触发，crdt.md §5），
@@ -327,7 +338,9 @@ class ProposalExecutor {
     } catch (_) {
       return false;
     }
-    return db.transitionProposal(proposalId, ProposalStatus.pending);
+    final ok = await db.transitionProposal(proposalId, ProposalStatus.pending);
+    if (ok) ProposalService.instance.notifyProposalsChanged();
+    return ok;
   }
 
   /// 权限边界（details §2.3，与校验分离双保险）：已归档任务拒绝 update/delete。
