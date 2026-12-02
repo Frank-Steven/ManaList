@@ -410,6 +410,13 @@ shared/schemas 仍是双端协议事实源，v3 更新如下（同步更新 `des
 - 并发闸 `limit.ts` SerialGate 扩展为按模型分闸（不同本地后端可并行，同一后端仍串行）。
 - 手机端离线直连远程 API 的能力保留（与 v2 一致的路由策略），desktop 不是唯一通路。
 
+### 6.4 v3.1 增量（2026-12-02，API 管理器 + 多设备通道修复）
+
+- **模型 CRUD**：`POST /v1/models`（新增）、`PUT /v1/models/:id`（浅合并改字段，id 不可改）、`DELETE /v1/models/:id`（默认被删回退剩余第一项）、`POST /v1/models/default`（设默认）、`POST /v1/models/:id/probe`（强制探测）；全部需配对 token。每次变更经 `ModelManager.onChanged` 回调持久化到用户配置文件（Electron = `userData/config.json`，CLI = `config/local.json`；`config.ts saveUserConfig`，0600，保留文件内其它键）。
+- **直连密钥**：`ModelConfig.apiKey`（schema 同步），只持久化到 0600 用户配置，优先级高于 `apiKeyEnv`；**只写**——`/v1/models` 及 CRUD 响应一律脱敏为 `hasApiKey` 布尔位（`models.ts sanitizeModel`）。连通性探测带 `Authorization` 头（旧实现无鉴权探测会把配好 key 的云端端点误报「不可达」）。
+- **管理页**：`GET /?token=<配对码>` 单页管理界面（`dashboard.ts`，无构建依赖）——模型列表/增删改/设默认/探测/配对码展示与重置；托盘菜单「打开管理界面」拼好 token 直开，`npm run start` 启动时打印带 token 的 URL。
+- **B45 多设备通道修复**：`adb reverse` 不带 `-s <serial>` 在真机 + 模拟器并存时必败（`more than one device/emulator`），看护循环静默重试 → 手机端表现为「电脑端离线」。`adb.ts` 全部 reverse 调用带 serial，新增 `ensureReverseOnDevices` 对全部已授权设备逐台建通道；`electron-main.ts` / `connect.ts` 看护改用之。
+
 ---
 
 ## 7. 存档导入/导出（v3 备份能力）

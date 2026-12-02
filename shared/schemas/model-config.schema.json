@@ -31,6 +31,14 @@
       "type": "string",
       "description": "API key 所在环境变量名（desktop 侧远程端点用），不直接存密钥。可选"
     },
+    "apiKey": {
+      "type": "string",
+      "description": "直连 API key（v3.1 API 管理器）：经 desktop 管理接口写入，只持久化到 desktop 用户配置文件（0600），优先级高于 apiKeyEnv。只写字段——GET /v1/models 响应里不回传，以 hasApiKey 布尔位代替。可选"
+    },
+    "hasApiKey": {
+      "type": "boolean",
+      "description": "只读上报字段（不属于配置）：GET /v1/models 条目上由 desktop 标注该模型是否已配置 key（直连或环境变量），供客户端显示「未配置密钥」。配置侧写入会被忽略。可选"
+    },
     "vision": {
       "type": ["boolean", "null"],
       "description": "图像输入（多模态）能力，三态语义的唯一事实源。true = 支持（图片按 OpenAI image_url 内容块内联发送）；false = 用户显式关闭（永不发送图片）；null 或字段缺省 = 未配置，由模型能力表推断（已知支持视觉的模型自动按支持处理，未知模型按未确认处理且不发送图片）。兼容旧配置：旧实现可能对从未配置的项写下 false 且无 visionExplicit 标记，这类值无法区分用户意图，读取方应视为未配置。可选",

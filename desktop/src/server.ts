@@ -1,7 +1,8 @@
 import http from "node:http";
 import os from "node:os";
 import { Ajv2020 } from "ajv/dist/2020.js";
-import { isAuthorized, type PairingManager } from "./auth.js";
+import { isAuthorized, safeEqual, type PairingManager } from "./auth.js";
+import { dashboardHtml } from "./dashboard.js";
 import { GateBusyError, GatePool } from "./limit.js";
 import { readSharedJson } from "./registry.js";
 import type { ModelManager } from "./models.js";
@@ -11,7 +12,7 @@ import {
   resolveVisionSupport,
   visionAllowsImages,
 } from "./model-capabilities.js";
-import type { ChatEvent, ChatRequest } from "./types.js";
+import type { ChatEvent, ChatRequest, ModelConfig } from "./types.js";
 
 export interface ServerOptions {
   host: string;
@@ -98,8 +99,25 @@ export function createServer(opts: ServerOptions): http.Server {
   // 请求体验证：shared/schemas/chat-request.schema.json（唯一事实源）
   const ajv = new Ajv2020({ allErrors: true, strict: false, validateFormats: false });
   const validateChat = ajv.compile(readSharedJson("schemas/chat-request.schema.json") as object);
+  const validateModel = ajv.compile(readSharedJson("schemas/model-config.schema.json") as object);
   // 并发闸（v3）：按模型 id 分闸——不同后端并行、同一后端串行，每闸最多排 8 个，再多 429
   const gates = new GatePool(1, 8);
+
+  /** 读取 JSON body；解析失败抛带 statusCode 的 400 错误。 */
+  const readJson = async (request: http.IncomingMessage): Promise<unknown> => {
+    try {
+      return JSON.parse(await readBody(request));
+    } catch {
+      throw Object.assign(new Error("invalid JSON body"), { statusCode: 400 });
+    }
+  };
+
+  /** CRUD 响应：变更后的模型条目（带一次新鲜探测，保存即可见可达性）。 */
+  const modelEntryResponse = async (id: string) => {
+    const m = opts.models.modelFor(id);
+    if (!m) return null;
+    return opts.models.entryFor(m, await opts.models.probe(id, true));
+  };
 
   return http.createServer(async (req, res) => {
     try {
@@ -158,6 +176,100 @@ export function createServer(opts: ServerOptions): http.Server {
         const models = await opts.models.probeAll();
         console.log(`[models] 配置已重载：${models.length} 个模型，默认 ${opts.models.defaultModelId}`);
         return sendJson(res, 200, { defaultModelId: opts.models.defaultModelId, models });
+      }
+
+      // ---- v3.1 API 管理器：管理页 + 模型 CRUD（全部需配对 token） ----
+
+      // 管理页（dashboard.ts）：?token=<配对码> 鉴权——与 /v1/* 同一信任模型
+      // （loopback + token）；托盘「打开管理界面」拼好 token 直接打开。
+      if (req.method === "GET" && pathname === "/") {
+        const pageToken = url.searchParams.get("token") ?? "";
+        if (!safeEqual(pageToken, opts.pairing.token))
+          return sendJson(res, 401, { error: "unauthorized" });
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        return res.end(dashboardHtml());
+      }
+
+      // 新增模型：body 为完整 ModelConfig（schema 校验）；id 重复 → 409
+      if (req.method === "POST" && pathname === "/v1/models") {
+        if (!isAuthorized(req, opts.pairing.token))
+          return sendJson(res, 401, { error: "unauthorized" });
+        const parsed = await readJson(req);
+        if (!validateModel(parsed)) {
+          return sendJson(res, 400, {
+            error: "invalid model config",
+            details: ajv.errorsText(validateModel.errors),
+          });
+        }
+        const entry = parsed as ModelConfig;
+        if (opts.models.modelFor(entry.id)) {
+          return sendJson(res, 409, { error: `模型 id 已存在: ${entry.id}` });
+        }
+        opts.models.upsertModel(entry);
+        console.log(`[models] 新增模型：${entry.id}（${entry.provider} · ${entry.model}）`);
+        return sendJson(res, 201, {
+          defaultModelId: opts.models.defaultModelId,
+          model: await modelEntryResponse(entry.id),
+        });
+      }
+
+      // 设默认模型：{"id": "..."}
+      if (req.method === "POST" && pathname === "/v1/models/default") {
+        if (!isAuthorized(req, opts.pairing.token))
+          return sendJson(res, 401, { error: "unauthorized" });
+        const parsed = (await readJson(req)) as { id?: unknown };
+        if (typeof parsed.id !== "string" || !opts.models.setDefaultModel(parsed.id)) {
+          return sendJson(res, 404, { error: `未知模型配置: ${String(parsed.id)}` });
+        }
+        console.log(`[models] 默认模型 → ${parsed.id}`);
+        return sendJson(res, 200, { defaultModelId: opts.models.defaultModelId });
+      }
+
+      // 单模型操作：PUT 改字段 / DELETE 删除 / POST .../probe 强制探测
+      const modelRoute = /^\/v1\/models\/([^/]+?)(\/probe)?$/.exec(pathname);
+      if (modelRoute && req.method !== "GET") {
+        if (!isAuthorized(req, opts.pairing.token))
+          return sendJson(res, 401, { error: "unauthorized" });
+        const id = decodeURIComponent(modelRoute[1]);
+        const existing = opts.models.modelFor(id);
+        if (!existing) {
+          return sendJson(res, 404, { error: `未知模型配置: ${id}` });
+        }
+        if (modelRoute[2] === "/probe" && req.method === "POST") {
+          return sendJson(res, 200, await modelEntryResponse(id));
+        }
+        if (req.method === "PUT") {
+          const parsed = (await readJson(req)) as Record<string, unknown>;
+          if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+            return sendJson(res, 400, { error: "invalid model patch" });
+          }
+          // id 不可改（它是对话绑定的外键）；其余字段浅合并后整体校验
+          const { id: _ignored, apiKey: patchKey, ...rest } = parsed;
+          const merged: ModelConfig = { ...existing, ...rest } as ModelConfig;
+          // apiKey 只写：显式传值才更新；传空串 = 清除密钥
+          if (typeof patchKey === "string") {
+            if (patchKey) merged.apiKey = patchKey;
+            else delete merged.apiKey;
+          }
+          if (!validateModel(merged)) {
+            return sendJson(res, 400, {
+              error: "invalid model config",
+              details: ajv.errorsText(validateModel.errors),
+            });
+          }
+          opts.models.upsertModel(merged);
+          console.log(`[models] 更新模型：${id}`);
+          return sendJson(res, 200, {
+            defaultModelId: opts.models.defaultModelId,
+            model: await modelEntryResponse(id),
+          });
+        }
+        if (req.method === "DELETE") {
+          opts.models.removeModel(id);
+          console.log(`[models] 删除模型：${id}，默认 → ${opts.models.defaultModelId || "（无）"}`);
+          return sendJson(res, 200, { defaultModelId: opts.models.defaultModelId });
+        }
+        return sendJson(res, 405, { error: "method not allowed" });
       }
 
       // v3 统一对话接口（design-v3 §6.3）：SSE 透传 token 流，不解析、不执行工具块
@@ -289,7 +401,12 @@ export function createServer(opts: ServerOptions): http.Server {
 
       sendJson(res, 404, { error: "not found" });
     } catch (err) {
-      sendJson(res, 500, { error: String(err) });
+      // readJson 解析失败带 statusCode: 400；其余按 500
+      const status =
+        typeof (err as { statusCode?: unknown })?.statusCode === "number"
+          ? (err as { statusCode: number }).statusCode
+          : 500;
+      sendJson(res, status, { error: String(err instanceof Error ? err.message : err) });
     }
   });
 }

@@ -1,14 +1,14 @@
 import { app, Tray, Menu, Notification, nativeImage, clipboard, shell } from "electron";
 import type { Server } from "node:http";
 import path from "node:path";
-import { loadConfig } from "./config.js";
+import { loadConfig, saveUserConfig } from "./config.js";
 import { DESKTOP_ROOT } from "./registry.js";
 import { PairingManager } from "./auth.js";
 import { createServer } from "./server.js";
 import { ModelManager, type ModelListEntry } from "./models.js";
 import {
   adbPath,
-  ensureReverse,
+  ensureReverseOnDevices,
   scanDevices,
   type DeviceInfo,
   type DeviceState,
@@ -51,7 +51,16 @@ if (!singleInstanceLock) {
 
 // 配置：包内 default.json → 包内 local.json（仅开发）→ userData/config.json（用户覆盖）
 const USER_CONFIG = path.join(app.getPath("userData"), "config.json");
-const modelManager = new ModelManager(() => loadConfig([USER_CONFIG]));
+// v3.1：管理接口的模型变更持久化到 userData/config.json（0600，可含直连 apiKey）
+const modelManager = new ModelManager(
+  () => loadConfig([USER_CONFIG]),
+  3000,
+  (cfg) => {
+    saveUserConfig(USER_CONFIG, cfg);
+    modelStatuses = []; // 触发下一轮看护重新探测并刷新菜单
+    rebuildMenu();
+  },
+);
 const PORT = loadConfig([USER_CONFIG]).port;
 const HOST = loadConfig([USER_CONFIG]).host;
 const BASE_URL = `http://${HOST}:${PORT}`;
@@ -255,6 +264,20 @@ function rebuildMenu(): void {
         rebuildMenu();
       },
     },
+    {
+      label: "打开管理界面（模型 / 密钥 / 配对）",
+      click: () => {
+        // 管理页经 ?token= 鉴权（与 /v1/* 同一信任模型：loopback + token）
+        void shell.openExternal(`${BASE_URL}/?token=${encodeURIComponent(pairing.token)}`);
+      },
+    },
+    {
+      label: "复制服务地址",
+      click: () => {
+        clipboard.writeText(BASE_URL);
+        event(`服务地址已复制：${BASE_URL}`);
+      },
+    },
     { type: "separator" },
     {
       label: "开机自启",
@@ -319,7 +342,9 @@ async function tick(): Promise<void> {
         changed = true;
         if (current) notify(`手机已连接：${current.model}（${current.serial}）`);
       }
-      adbReady = await ensureReverse(PORT);
+      // B45：逐台已授权设备建立通道（真机 + 模拟器并存时 `adb reverse` 不带
+      // -s 必败，这是「Android 连不上」的根因）；任一设备就绪即视为通道就绪。
+      adbReady = await ensureReverseOnDevices(PORT, scan.devices);
       if (adbReady && !changed) {
         // 通道静默重建成功，不打扰
       } else if (adbReady) {

@@ -124,9 +124,18 @@ export async function deviceState(): Promise<DeviceState> {
   return (await scanDevices()).state;
 }
 
-export async function reverseEstablished(port: number): Promise<boolean> {
+/**
+ * 多设备时的寻址前缀（B45）：`adb reverse` 不带 -s 在多于一台设备/模拟器时
+ * 直接报「more than one device/emulator」——看护循环每轮静默失败、通道永远建不起来，
+ * 手机端表现为「电脑端离线」。所有 reverse 调用必须带目标 serial。
+ */
+export function serialArgs(serial: string | undefined, args: string[]): string[] {
+  return serial ? ["-s", serial, ...args] : args;
+}
+
+export async function reverseEstablished(port: number, serial?: string): Promise<boolean> {
   try {
-    const out = await adb(["reverse", "--list"]);
+    const out = await adb(serialArgs(serial, ["reverse", "--list"]));
     return out.includes(`tcp:${port}`);
   } catch {
     return false;
@@ -134,12 +143,27 @@ export async function reverseEstablished(port: number): Promise<boolean> {
 }
 
 /** 确保 adb reverse tcp:port 存在；已存在直接返回 true，失败返回 false（不抛异常）。 */
-export async function ensureReverse(port: number): Promise<boolean> {
-  if (await reverseEstablished(port)) return true;
+export async function ensureReverse(port: number, serial?: string): Promise<boolean> {
+  if (await reverseEstablished(port, serial)) return true;
   try {
-    await adb(["reverse", `tcp:${port}`, `tcp:${port}`]);
-    return await reverseEstablished(port);
+    await adb(serialArgs(serial, ["reverse", `tcp:${port}`, `tcp:${port}`]));
+    return await reverseEstablished(port, serial);
   } catch {
     return false;
   }
+}
+
+/**
+ * 对全部已授权设备建立 reverse（B45）：真机 + 模拟器并存时逐台建立，
+ * 返回「至少一台通道就绪」。手机端 App 装在哪台都能连上。
+ */
+export async function ensureReverseOnDevices(
+  port: number,
+  devices: DeviceInfo[],
+): Promise<boolean> {
+  let anyReady = false;
+  for (const d of devices) {
+    if (await ensureReverse(port, d.serial)) anyReady = true;
+  }
+  return anyReady;
 }

@@ -130,6 +130,13 @@ export interface ModelConfig {
   /** API key 所在环境变量名，不直接存密钥 */
   apiKeyEnv?: string;
   /**
+   * 直连 API key（v3.1 API 管理器）：通过管理接口/管理页写入，只持久化到
+   * 用户配置文件（Electron = userData/config.json，CLI = config/local.json，
+   * 0600）。优先级高于 [apiKeyEnv]。**绝不进 API 响应**——/v1/models 上报时
+   * 脱敏为 hasApiKey 布尔位。
+   */
+  apiKey?: string;
+  /**
    * 图像输入（多模态）三态（B11，语义见 model-capabilities.ts）：
    * true = 支持；false = 用户显式关闭；null/缺省 = 未配置（按模型能力表推断）。
    *

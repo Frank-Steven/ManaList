@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { DESKTOP_ROOT } from "./registry.js";
 import type { ModelConfig } from "./types.js";
@@ -50,5 +50,34 @@ function mergeModels(cfg: Config, overrides: Array<Record<string, unknown>>): vo
     } else {
       cfg.models.push(entry as unknown as ModelConfig);
     }
+  }
+}
+
+/**
+ * 把当前生效的 models 与 defaultModelId 持久化到用户配置文件（v3.1 API 管理器）。
+ *
+ * 写法 = 读出现有用户文件 → 覆盖 models/defaultModelId 两个键 → 写回：
+ * 用户在文件里自配的 host/port 等标量保留。由于合并语义是「用户文件最后应用」，
+ * 写全量 models 与逐 id diff 等价。
+ *
+ * 文件 0600：models 里可能含直连 apiKey（types.ts ModelConfig.apiKey）。
+ */
+export function saveUserConfig(filePath: string, cfg: Config): void {
+  let existing: Record<string, unknown> = {};
+  if (existsSync(filePath)) {
+    try {
+      existing = JSON.parse(readFileSync(filePath, "utf8")) as Record<string, unknown>;
+    } catch {
+      // 文件损坏：以当前生效配置为准重写（管理接口本就只维护这两个键）
+    }
+  }
+  existing.models = cfg.models;
+  existing.defaultModelId = cfg.defaultModelId;
+  writeFileSync(filePath, JSON.stringify(existing, null, 2) + "\n", { mode: 0o600 });
+  // writeFileSync 的 mode 只在创建时生效；文件可能早已被旧版本/手写创建 → 显式收紧
+  try {
+    chmodSync(filePath, 0o600);
+  } catch {
+    // Windows 无 POSIX 权限位，忽略
   }
 }

@@ -4,7 +4,7 @@ import { loadConfig } from "./config.js";
 import { resolveServerLaunch } from "./launch.js";
 import { DESKTOP_ROOT } from "./registry.js";
 import { loadOrCreatePairing } from "./auth.js";
-import { deviceState, ensureReverse } from "./adb.js";
+import { ensureReverseOnDevices, scanDevices } from "./adb.js";
 
 /**
  * 一键连接看护：起服务（如未运行）→ 检测手机授权 → 建立 adb reverse →
@@ -69,20 +69,22 @@ let lastState = "";
 async function tick(): Promise<void> {
   await ensureServer();
 
-  const dev = await deviceState();
-  if (dev === "absent") {
+  const scan = await scanDevices();
+  if (scan.state === "absent") {
     if (lastState !== "absent") log("未检测到手机。请用 USB 连接并开启 USB 调试。");
     lastState = "absent";
     return;
   }
-  if (dev === "unauthorized") {
+  if (scan.state === "unauthorized") {
     if (lastState !== "unauthorized")
       log("手机已连接但未授权——请在手机弹窗中允许 USB 调试。");
     lastState = "unauthorized";
     return;
   }
 
-  if (!(await ensureReverse(PORT))) {
+  // B45：多设备（真机 + 模拟器）时逐台带 -s 建立 reverse；不带 -s 的裸
+  // `adb reverse` 在多设备下必败，是「Android 连不上」的根因。
+  if (!(await ensureReverseOnDevices(PORT, scan.devices))) {
     if (lastState !== "reverse-fail") log(`adb reverse 建立失败，重试中…`);
     lastState = "reverse-fail";
     return;
