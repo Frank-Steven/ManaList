@@ -5,6 +5,7 @@ import '../../models/note.dart';
 import '../../services/database.dart';
 import '../../services/undo_service.dart';
 import '../assistant/attachment_pick_controller.dart';
+import '../shared/app_tokens.dart';
 import 'chapters_page.dart';
 
 /// 撤销统一入口（设计 §6，v2.1）：逆操作入队 + SnackBar 提示（「{label}」+ 撤销按钮，
@@ -221,7 +222,7 @@ class NotesPageState extends State<NotesPage> {
     // ui-structure §3：分区页不持有 AppBar（由库页容器统一持有）。
     return Scaffold(
       body: _notebooks.isEmpty
-          ? const Center(child: Text('暂无笔记本，点右下角 + 新建'))
+          ? const Center(child: Text('暂无笔记本，点右上角新建'))
           : ReorderableListView.builder(
               itemCount: _notebooks.length,
               onReorderItem: _onReorder,
@@ -233,7 +234,8 @@ class NotesPageState extends State<NotesPage> {
                   title: Text(notebook.name),
                   subtitle:
                       Text('${_chapterCounts[notebook.id] ?? 0} 个章节'),
-                  trailing: PopupMenuButton<String>(
+                  // ux-improvements §3：尾端菜单视觉右缘对齐 kEdgeMargin
+                  trailing: AppEdge.trailing(PopupMenuButton<String>(
                     onSelected: (action) => switch (action) {
                       'rename' => _renameNotebook(notebook),
                       _ => _deleteNotebook(notebook),
@@ -242,7 +244,7 @@ class NotesPageState extends State<NotesPage> {
                       PopupMenuItem(value: 'rename', child: Text('重命名')),
                       PopupMenuItem(value: 'delete', child: Text('删除')),
                     ],
-                  ),
+                  )),
                   onTap: () => _openChapters(notebook),
                 );
               },

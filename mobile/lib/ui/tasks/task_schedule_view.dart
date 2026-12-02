@@ -5,6 +5,7 @@ import '../../services/database.dart';
 import '../../services/task_scale.dart';
 import '../../services/undo_service.dart';
 import '../messages/message_widgets.dart';
+import '../shared/app_tokens.dart';
 import 'task_detail_panel.dart';
 import 'task_editor.dart';
 import 'task_tile.dart';
@@ -1033,7 +1034,10 @@ class TaskScheduleViewState extends State<TaskScheduleView>
         // 1 + 40 > 面板高 40，底部报 Bottom overflowed by 1.00 pixels
         height: _barCollapsedH - 1,
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(12, 6, 12, 2),
+          // ux-improvements §3：右缘统一 kEdgeMargin；时间范围贴右缘对齐——
+          // 旧写法 Spacer+Flexible 各占 1 份弹性空间，文本最长只能占剩余
+          // 宽度的一半，看起来就像「左对齐在一个固定位置」而非右对齐。
+          padding: const EdgeInsets.fromLTRB(kEdgeMargin, 6, kEdgeMargin, 2),
           child: Row(
             children: [
               Text('任务', style: Theme.of(context).textTheme.titleSmall),
@@ -1043,16 +1047,13 @@ class TaskScheduleViewState extends State<TaskScheduleView>
                       color: cs.onSurfaceVariant)),
               const Spacer(),
               if (range.isNotEmpty)
-                Flexible(
-                  child: Text(
-                    range,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context)
-                        .textTheme
-                        .bodySmall
-                        ?.copyWith(color: cs.onSurfaceVariant),
-                  ),
+                Text(
+                  range,
+                  maxLines: 1,
+                  style: Theme.of(context)
+                      .textTheme
+                      .bodySmall
+                      ?.copyWith(color: cs.onSurfaceVariant),
                 ),
             ],
           ),

@@ -2,6 +2,7 @@ import "package:flutter/material.dart";
 
 import "../../../services/assistant/models.dart";
 import "../../../services/context_window.dart";
+import "../../shared/app_tokens.dart";
 import "context_meter.dart";
 
 /// F36 方案A（2026-11-13）：输入区上方的「模型胶囊 + 思考强度胶囊 + 上下文圆环」行，
@@ -113,7 +114,9 @@ class ReasoningPillRow extends StatelessWidget {
     final cs = Theme.of(context).colorScheme;
     return Padding(
       // F38：右侧内边距 4 → 12（与左侧对称，胶囊整体左移，不再贴行右边缘）。
-      padding: const EdgeInsets.fromLTRB(12, 2, 12, 2),
+      // 2026-12 ux-improvements §3：右缘统一 kEdgeMargin(16)——右端上下文
+      // 圆环的视觉右缘与其他页面末位控件取同一口径（左侧 12 与消息流对齐，不动）。
+      padding: const EdgeInsets.fromLTRB(12, 2, kEdgeMargin, 2),
       child: Row(
         children: [
           // F39：点击是「跳转模型配置页」而不是下拉，所以不再画 ▾ 小三角

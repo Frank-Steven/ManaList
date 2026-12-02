@@ -35,13 +35,9 @@ import '../shared/skeleton_list.dart';
 class MessagesPage extends StatefulWidget {
   const MessagesPage({
     super.key,
-    this.onSelectionChanged,
     this.pickMode = false,
     this.pickController,
   });
-
-  /// 多选态变化回调：库页容器用来在多选时隐藏 FAB（避免遮挡底部操作条）。
-  final ValueChanged<bool>? onSelectionChanged;
 
   /// 附件选择模式（2026-11-01）：复用本页的多选/筛选器/分类展开，
   /// 选择状态写入 [pickController]（跨分区累积），底部操作条由
@@ -190,7 +186,6 @@ class MessagesPageState extends State<MessagesPage> {
           }
         }
       }
-      widget.onSelectionChanged?.call(_selecting);
       // F1（ux-fixes-2026-11 §1.2-5）：首屏组头图标批量预热
       unawaited(
           AppIconService.instance.prewarm(_sources.map((s) => s.packageName)));
@@ -618,10 +613,9 @@ class MessagesPageState extends State<MessagesPage> {
   /// 只包一层 ScaffoldMessenger 而不传 messenger 等于没修（真机复现过）。
   /// SnackBar 4 秒与 UndoService 10 秒均不改。
   void _showUndo(String label) {
-    // aboveFab:true —— 本页多选时右下角有 FAB，提示需浮在 FAB 上方，
-    // 否则真机上「撤销」中心会被 FAB 覆盖、tap 打不到（task-86 复现）。
+    // 2026-12 ux-improvements §1：库页分区 FAB 已移除，aboveFab 抬高不再必要。
     showUndoSnackBar(context, label,
-        onUndone: reload, messenger: _messengerKey.currentState, aboveFab: true);
+        onUndone: reload, messenger: _messengerKey.currentState);
   }
 
   // ---- 多选模式 ----
@@ -661,7 +655,6 @@ class MessagesPageState extends State<MessagesPage> {
       if (!_selected.remove(m.id)) _selected.add(m.id);
       if (_selected.isEmpty) _selecting = false;
     });
-    widget.onSelectionChanged?.call(_selecting);
   }
 
   void _exitSelection() {
@@ -675,7 +668,6 @@ class MessagesPageState extends State<MessagesPage> {
       _selecting = false;
       _selected.clear();
     });
-    widget.onSelectionChanged?.call(false);
   }
 
   Future<void> _runBatch(Future<void> Function(List<Message>) op) async {
@@ -1199,7 +1191,6 @@ class MessagesPageState extends State<MessagesPage> {
                   _selecting = true;
                   _selected.add(m.id);
                 });
-                widget.onSelectionChanged?.call(true);
               }
             },
     );
@@ -1228,7 +1219,6 @@ class MessagesPageState extends State<MessagesPage> {
         _selected.addAll(msgs.map((m) => m.id));
       }
     });
-    widget.onSelectionChanged?.call(_selecting);
   }
 
   /// 组头的三态勾选（0 无 / 1 部分 / 2 全部）。
@@ -1246,7 +1236,6 @@ class MessagesPageState extends State<MessagesPage> {
       _selecting = true;
       _selected.addAll(msgs.map((m) => m.id));
     });
-    widget.onSelectionChanged?.call(true);
   }
 
   /// 分组分页（2026-11-01）：每组首屏 [kGroupPageInitial] 条，
