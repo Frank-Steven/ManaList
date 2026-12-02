@@ -11,9 +11,10 @@ import 'files_page.dart';
 /// ui-structure §3/§6.1 收编后：整屏唯一 AppBar 由本页持有（标题「库」，
 /// TabBar 收进 AppBar.bottom），三个分区页不再带 AppBar；分区级操作上收
 /// 进 AppBar actions，按分区分显隐。
-/// 2026-12 ux-improvements §1：分区 FAB 整体移除——原 FAB 语义随分区切换、
-/// 点击反馈不一（新页面/抽屉/弹窗混杂），消息与文件分区本无高频主创建需求；
-/// 「新建笔记本 / 手动添加 / 导入文件」一律改为 AppBar action 图标。
+/// 2026-12（用户定稿）：笔记/文件分区的主创建回到**右下角悬浮按钮**
+/// （新建笔记本 / 导入文件，FAB 由分区页自渲染），AppBar 不再放这两个入口，
+/// 分区内的同功能按钮（面包屑「导入文件」等）一并移除；
+/// 消息分区保留「手动添加 / 已归档」两个 action。
 /// 当前分区与 [AppUiState.librarySection] 双向同步，别处（如 AI 横幅）
 /// 可通过 AppUiState.openLibrary 定位分区。
 class LibraryPage extends StatefulWidget {
@@ -82,17 +83,10 @@ class LibraryPageState extends State<LibraryPage>
   Future<void> reloadMessages() async =>
       _messagesKey.currentState?.reload();
 
-  /// 分区主操作（ux-improvements §1：原 FAB 上收为 AppBar action，
-  /// 反馈统一为「立即进入对应流程」，不再弹语义不一的浮层）。
+  /// 分区主操作（2026-12 用户定稿）：笔记/文件分区的主创建走分区页自带的
+  /// 右下角 FAB，AppBar 不再放；消息分区保留「手动添加 / 已归档」。
   List<Widget> _buildActions() {
     return switch (_tab.index) {
-      AppUiState.librarySectionNotes => [
-          IconButton(
-            tooltip: '新建笔记本',
-            icon: const Icon(Icons.create_new_folder_outlined),
-            onPressed: () => _notesKey.currentState?.createNotebook(),
-          ),
-        ],
       AppUiState.librarySectionMessages => [
           IconButton(
             tooltip: '手动添加',
@@ -106,13 +100,7 @@ class LibraryPageState extends State<LibraryPage>
             onPressed: () => _messagesKey.currentState?.openArchived(),
           ),
         ],
-      _ => [
-          IconButton(
-            tooltip: '导入文件',
-            icon: const Icon(Icons.upload_file_outlined),
-            onPressed: () => _filesKey.currentState?.importEntry(),
-          ),
-        ],
+      _ => const [],
     };
   }
 

@@ -512,7 +512,7 @@ class _CellMark {
   final bool isStartCell;
   final bool isEndCell;
 
-  /// 子任务（父任务在同视图可见时与父同 y，画更小节点/更细线段）。
+  /// 旧父子任务叠加标记（v18 起 parent_id 恒 null → 恒 false，兼容路径保留）。
   final bool isSubtask;
 
   const _CellMark({
@@ -622,7 +622,7 @@ class _MonthLayout {
       final laneIdx = _priorities.contains(t.priority)
           ? _priorities.indexOf(t.priority)
           : 1;
-      // 子任务：父任务在本视图可见时用父的泳道 y（设计 §3）
+      // 旧父子叠加：v18 起 parent_id 恒 null，isSubtask 恒 false（兼容路径）
       final pid = t.parentId;
       final parent = pid == null ? null : originals[pid];
       final isSubtask = parent != null;

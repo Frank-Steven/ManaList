@@ -18,8 +18,8 @@ import '../shared/skeleton_list.dart';
 /// v2.5 内嵌详情）：顶部尺度页签（含计数徽标）+ PageView 滑动翻页。
 /// 点击任务行进入详情模式：页面下部内嵌 TaskDetailPanel（与甘特视图共用），
 /// 返回按钮/切换页签回列表模式；仅面板右上角编辑图标进编辑器；
-/// 有子任务的行尾显示「已完成数/总数」；面板中点击父/子任务跳转到对应
-/// 尺度页签并高亮定位。
+/// 有依赖任务的行尾显示「已完成依赖数/总数」（v18 依赖任务，取代父子任务）；
+/// 面板中点击依赖/被依赖任务跳转到对应尺度页签并高亮定位。
 /// v2.6.1 批量操作：长按进入多选（与消息页同一范式：点选增减、顶部已选数
 /// +全选+取消、底部操作条）；已完成页签行尾加「归档」按钮。底部操作按所选
 /// 任务状态交集：全部已归档 → 删除/取出；全部未归档且全部 active → 归档/完成；
@@ -62,28 +62,22 @@ class TaskListViewState extends State<TaskListView> {
   List<Task> _done = [];
   List<Task> _archived = [];
 
-  /// 各父任务的直接子任务进度（done, total）（v2.3）。
+  /// 各任务的依赖进度（done, total）（v18 依赖任务，取代 v2.3 子任务进度）。
   Map<String, (int, int)> _progress = {};
   bool _loading = true;
 
   // ---- P1 性能：页签派生数据缓存 ----
-  // 以前 build 里为 10 个页签各跑一次 _childrenMap/_visibleRows，
+  // 以前 build 里为 10 个页签各跑一次行派生，
   // 「全部」页签还每次重排 _allTasksSorted、徽标 getter 被取 10 次（每次 O(N)）。
   // 现在数据只在 reload 后算一次；勾选/多选/切换页签不再重算。
   /// 各页签计数徽标（下标 = _tabLabels 下标）。
   List<int> _tabBadges = const [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
-  /// 页签 → 子任务分组（与折叠状态无关）。
-  final Map<int, Map<String, List<Task>>> _tabByParent = {};
-
-  /// 页签 → 展开/折叠后的可见行（折叠变化时只失效这一层）。
+  /// 页签 → 可见行（v18：列表平铺，不再有子任务嵌套/折叠）。
   final Map<int, List<Task>> _tabRows = {};
 
   /// 截断提示只提示一次/会话（P3-8）
   bool _limitHintShown = false;
-
-  /// 折叠的父任务 id（设计 §3：子任务在父行下缩进，默认展开）。
-  final Set<String> _collapsedParents = {};
 
   /// 高亮定位的任务（v2.3：详情面板跳转选中态）。
   String? _selectedTaskId;
@@ -149,7 +143,7 @@ class TaskListViewState extends State<TaskListView> {
       db.getUntimedTasks(),
       db.getTasks(status: TaskStatus.done),
       db.getTasks(status: TaskStatus.archived),
-      db.getSubtaskProgress(),
+      db.getDependencyProgress(),
       db.countTasks(),
     ]);
     final active = results[0] as List<Task>;
@@ -224,9 +218,9 @@ class TaskListViewState extends State<TaskListView> {
     widget.onSelectionChanged?.call(_selecting);
   }
 
-  /// P1：一次性重建各页签派生数据（任务排序 + 子任务分组 + 可见行 + 徽标）。
+  /// P1：一次性重建各页签派生数据（任务排序 + 可见行 + 徽标）。
   /// 只在 reload 后调用；勾选完成、多选、切换页签都直接复用。
-  /// 页签 → 原始任务列表（不随折叠变化）。
+  /// 页签 → 原始任务列表。
   List<Task> _tabTasks(int tab) {
     switch (tab) {
       case 7:
@@ -243,13 +237,9 @@ class TaskListViewState extends State<TaskListView> {
   }
 
   void _rebuildTabCache() {
-    _tabByParent.clear();
     _tabRows.clear();
     for (final tab in _tabOrder) {
-      final tasks = _tabTasks(tab);
-      final byParent = _childrenMap(tasks);
-      _tabByParent[tab] = byParent;
-      _tabRows[tab] = _visibleRows(tasks, byParent);
+      _tabRows[tab] = _tabTasks(tab);
     }
     _tabBadges = [
       for (final s in _scaleTabs) _byScale[s]!.length,
@@ -260,23 +250,11 @@ class TaskListViewState extends State<TaskListView> {
     ];
   }
 
-  /// 折叠状态变化：只有「可见行」依赖折叠，分组继续复用，这里只失效可见行。
-  void _invalidateRows() => _tabRows.clear();
-
-  /// 取某页签的可见行；被 [_invalidateRows] 清掉时按需补算。
-  ///
-  /// 2026-10-20 Lead 复核修复：原实现清空后 build 里只读缓存、拿不到就返回空列表，
-  /// 表现为「一折叠父任务整页列表变空」，直到下次 reload 才恢复。
+  /// 取某页签的可见行；缓存缺失时按需补算（首帧/异常路径）。
   List<Task> _rowsFor(int tab) {
     final cached = _tabRows[tab];
     if (cached != null) return cached;
-    final byParent = _tabByParent[tab];
-    if (byParent == null) {
-      // 连分组都没有（首帧/异常）：整体重建一次
-      _rebuildTabCache();
-      return _tabRows[tab] ?? const <Task>[];
-    }
-    final rows = _visibleRows(_tabTasks(tab), byParent);
+    final rows = _tabTasks(tab);
     _tabRows[tab] = rows;
     return rows;
   }
@@ -442,20 +420,10 @@ class TaskListViewState extends State<TaskListView> {
     if (mounted) _showUndoSnack(completing ? '已完成' : '已恢复');
   }
 
-  /// 批量删除已归档任务（v2.6.1）：删父前子任务先升级为普通任务，
-  /// 与单个删除同一复合撤销语义（设计 §7）。
-  /// 删除前快照锚点行 + 受影响正文原文，撤销时整体复原（设计 §7 修订）。
+  /// 批量删除已归档任务（v2.6.1）：v18 起依赖边随删除级联清除，
+  /// 删除前快照锚点行 + 依赖边，撤销时整体复原（设计 §7 修订）。
   Future<void> _batchDelete(List<Task> targets) async {
     final db = AppDatabase.instance;
-    final childrenOf = <String, List<Task>>{};
-    for (final t in targets) {
-      final children = await db.getChildTasks(t.id);
-      if (children.isEmpty) continue;
-      childrenOf[t.id] = children;
-      for (final c in children) {
-        await db.updateTask(c.copyWith(parentId: () => null));
-      }
-    }
     final snapshot =
         await db.snapshotTaskDeletion([for (final t in targets) t.id]);
     await db.deleteTasks([for (final t in targets) t.id]);
@@ -466,11 +434,6 @@ class TaskListViewState extends State<TaskListView> {
           await db.insertTask(t);
         }
         await db.restoreTaskDeletionSnapshot(snapshot);
-        for (final children in childrenOf.values) {
-          for (final c in children) {
-            await db.updateTask(c);
-          }
-        }
       },
     );
     _exitSelection();
@@ -486,16 +449,11 @@ class TaskListViewState extends State<TaskListView> {
     final task = result?.task;
     if (result == null || result.deleted || task == null || !mounted) return;
     final db = AppDatabase.instance;
-    if (result.parentExpanded != null) {
-      await db.updateTask(result.parentExpanded!);
-    }
     await db.insertTask(task);
-    final parentBefore = result.parentBefore;
     UndoService.instance.register(
       label: '已新建',
       undo: () async {
         await db.deleteTasks([task.id]);
-        if (parentBefore != null) await db.updateTask(parentBefore);
       },
     );
     await reload();
@@ -507,13 +465,7 @@ class TaskListViewState extends State<TaskListView> {
     if (result == null || !mounted) return;
     final db = AppDatabase.instance;
     if (result.deleted) {
-      // 删父任务前先把子任务升级为普通任务（parent_id 置空），
-      // 与删除合并为一个复合撤销（设计 §7）。
-      final children = await db.getChildTasks(task.id);
-      for (final c in children) {
-        await db.updateTask(c.copyWith(parentId: () => null));
-      }
-      // 删除前快照锚点行 + 受影响正文原文，撤销时整体复原。
+      // 删除前快照锚点行 + 依赖边（v18），撤销时整体复原。
       final snapshot = await db.snapshotTaskDeletion([task.id]);
       await db.deleteTasks([task.id]);
       UndoService.instance.register(
@@ -521,24 +473,16 @@ class TaskListViewState extends State<TaskListView> {
         undo: () async {
           await db.insertTask(task);
           await db.restoreTaskDeletionSnapshot(snapshot);
-          for (final c in children) {
-            await db.updateTask(c);
-          }
         },
       );
       await reload();
       if (mounted) _showUndoSnack('已删除');
     } else if (result.task != null) {
-      if (result.parentExpanded != null) {
-        await db.updateTask(result.parentExpanded!);
-      }
       await db.updateTask(result.task!);
-      final parentBefore = result.parentBefore;
       UndoService.instance.register(
         label: '已保存',
         undo: () async {
           await db.insertTask(task);
-          if (parentBefore != null) await db.updateTask(parentBefore);
         },
       );
       await reload();
@@ -566,15 +510,13 @@ class TaskListViewState extends State<TaskListView> {
   }
 
   /// 跳转到任务对应尺度页签并高亮定位（滚动到可见 + 选中态）（设计 §3，v2.3）。
-  /// v2.5：详情面板中点击父/子任务时调用——退出详情模式，回列表高亮目标行。
+  /// v2.5：详情面板中点击依赖/被依赖任务时调用——退出详情模式，回列表高亮目标行。
   void _jumpToTask(Task t) {
     final tab = _tabForTask(t);
     setState(() {
       _tab = tab;
       _selectedTaskId = t.id;
       _detailTask = null;
-      if (t.parentId != null) _collapsedParents.remove(t.parentId);
-      _invalidateRows();
     });
     // B09：页签值 → PageView 页码必须按 [_tabOrder] 换算（列表页按展示顺序排页，
     // 页下标 ≠ 页签值；与 F14 [focusTask] 同一套换算）。
@@ -603,7 +545,7 @@ class TaskListViewState extends State<TaskListView> {
 
   /// F14：外部请求定位到某任务（消息详情「关联待办」点击的落点）。
   ///
-  /// 与 [_jumpToTask]（详情面板里点父/子任务）的区别：
+  /// 与 [_jumpToTask]（详情面板里点依赖/被依赖任务）的区别：
   /// - 页签 → PageView 页码按 [_tabOrder] 换算（列表页按展示顺序排页，
   ///   页下标 ≠ 页签值）；
   /// - 滚动**顶部对齐**（alignment: 0）；
@@ -623,8 +565,6 @@ class TaskListViewState extends State<TaskListView> {
     setState(() {
       _tab = tab;
       _detailTask = null; // 退出内嵌详情，露出列表
-      if (task.parentId != null) _collapsedParents.remove(task.parentId);
-      _invalidateRows(); // 折叠态变了 → 可见行重算
       _flashTaskId = task.id;
     });
 
@@ -874,18 +814,17 @@ class TaskListViewState extends State<TaskListView> {
   }
 
   Widget _buildTabBody(int tab) {
-    // P1：可见行与子任务分组来自 reload 时的缓存（折叠变化时才重算）。
+    // P1：可见行来自 reload 时的缓存。
     final rows = _rowsFor(tab);
-    final byParent = _tabByParent[tab] ?? const <String, List<Task>>{};
     switch (tab) {
       case 7:
-        return _taskListView(rows, byParent, tab: tab, done: true);
+        return _taskListView(rows, tab: tab, done: true);
       case 8:
-        return _taskListView(rows, byParent, tab: tab, archived: true);
+        return _taskListView(rows, tab: tab, archived: true);
       case 9:
-        return _taskListView(rows, byParent, tab: tab, mixed: true);
+        return _taskListView(rows, tab: tab, mixed: true);
       default:
-        return _taskListView(rows, byParent, tab: tab);
+        return _taskListView(rows, tab: tab);
     }
   }
 
@@ -899,57 +838,19 @@ class TaskListViewState extends State<TaskListView> {
         onClose: () => setState(() => _detailTask = null),
         onEdit: () => _editTask(task),
         onOpenTask: _jumpToTask,
+        onChanged: () async => reload(),
       ),
     );
   }
 
-  /// 子任务分组（设计 §3）：父任务在同列表时子任务附在父行下缩进，
-  /// 父不在本列表的子任务按顶级行平铺；父行可折叠（默认展开）。
-  Map<String, List<Task>> _childrenMap(List<Task> tasks) {
-    final ids = {for (final t in tasks) t.id};
-    final byParent = <String, List<Task>>{};
-    for (final t in tasks) {
-      final p = t.parentId;
-      if (p != null && ids.contains(p)) {
-        byParent.putIfAbsent(p, () => []).add(t);
-      }
-    }
-    return byParent;
-  }
-
-  List<Task> _visibleRows(List<Task> tasks, Map<String, List<Task>> byParent) {
-    final rows = <Task>[];
-    for (final t in tasks) {
-      final p = t.parentId;
-      if (p != null && byParent.containsKey(p)) continue; // 由父行带出
-      rows.add(t);
-      if (!_collapsedParents.contains(t.id)) {
-        rows.addAll(byParent[t.id] ?? const []);
-      }
-    }
-    return rows;
-  }
-
-  Widget _tileFor(Task task, Map<String, List<Task>> byParent,
+  Widget _tileFor(Task task,
       {bool archived = false, bool recent = false, bool keyed = true}) {
-    final isChild =
-        task.parentId != null && byParent.containsKey(task.parentId);
-    final children = byParent[task.id] ?? const <Task>[];
     final progress = _progress[task.id];
     final tile = TaskTile(
       key: keyed ? _rowKeys.putIfAbsent(task.id, () => GlobalKey()) : null,
       task: task,
       archived: archived,
       recent: recent,
-      indent: isChild ? 24 : 0,
-      hasChildren: children.isNotEmpty,
-      collapsed: _collapsedParents.contains(task.id),
-      onToggleCollapse: () => setState(() {
-        if (!_collapsedParents.remove(task.id)) {
-          _collapsedParents.add(task.id);
-        }
-        _invalidateRows(); // 折叠只影响可见行
-      }),
       progress: (progress != null && progress.$2 > 0) ? progress : null,
       selected: task.id == _selectedTaskId,
       selecting: _selecting,
@@ -985,7 +886,7 @@ class TaskListViewState extends State<TaskListView> {
     );
   }
 
-  Widget _taskListView(List<Task> rows, Map<String, List<Task>> byParent,
+  Widget _taskListView(List<Task> rows,
       {required int tab,
       bool done = false,
       bool archived = false,
@@ -1008,7 +909,7 @@ class TaskListViewState extends State<TaskListView> {
       itemBuilder: (context, i) {
         if (i == rows.length) return const SizedBox(height: 32);
         final task = rows[i];
-        return _tileFor(task, byParent,
+        return _tileFor(task,
             archived: mixed
                 ? task.status == TaskStatus.archived
                 : archived,

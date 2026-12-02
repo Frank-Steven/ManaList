@@ -549,8 +549,8 @@ class FilesPageState extends State<FilesPage> {
     }
   }
 
-  /// 导入入口（2026-12 ux-improvements §1：库页 FAB 移除，由 AppBar 图标触发；
-  /// §2：弹层走统一封装，内容可滚动不可能溢出）。
+  /// 导入入口（2026-12 用户定稿：主创建回到右下角 FAB —— 库页 AppBar 与
+  /// 面包屑行里的同功能「导入文件」按钮均已移除；弹层走统一封装，内容可滚动）。
   Future<void> importEntry() async {
     final action = await showAppActionSheet<String>(
       context,
@@ -870,11 +870,6 @@ class FilesPageState extends State<FilesPage> {
             tooltip: '新建文件夹',
             icon: const Icon(Icons.create_new_folder_outlined),
             onPressed: _createFolder,
-          ),
-          IconButton(
-            tooltip: '导入文件',
-            icon: const Icon(Icons.upload_file_outlined),
-            onPressed: importEntry,
           ),
         ],
       ),
@@ -1271,6 +1266,15 @@ class FilesPageState extends State<FilesPage> {
     // 原 AppBar 里的导入进度指示降级为内容顶部进度条。
     final itemCount = _view.folders.length + _view.files.length;
     return Scaffold(
+      // 2026-12（用户定稿）：文件上传的唯一入口 = 右下角 FAB
+      // （库页 AppBar 与面包屑的同功能按钮已移除）；pick 模式不渲染。
+      floatingActionButton: widget.pickMode
+          ? null
+          : FloatingActionButton(
+              tooltip: '导入文件',
+              onPressed: importEntry,
+              child: const Icon(Icons.upload_file_outlined),
+            ),
       body: Column(
         children: [
           if (_importing) const LinearProgressIndicator(minHeight: 2),
@@ -1290,7 +1294,7 @@ class FilesPageState extends State<FilesPage> {
                 : itemCount == 0
                     ? Center(
                         child: Text(
-                            _folder.isEmpty ? '暂无文件，点右上角导入' : '空文件夹',
+                            _folder.isEmpty ? '暂无文件，点右下角 + 导入' : '空文件夹',
                             style: TextStyle(color: cs.onSurfaceVariant)),
                       )
                     : RefreshIndicator(

@@ -207,12 +207,14 @@ class LibraryFileService {
   /// 文件本体复制进附件仓库（sha256 去重），元数据入 files 表。
   /// 源文件不可读时返回 null（与 AttachmentStore.importPath 一致）。
   /// [folder]：导入落到的文件夹（v9，'' = 根目录）。
+  /// [hidden]（v17）：true = 随对话存储、不在库中显示（对话页单独上传的图片）。
   Future<LibraryFile?> importFromPath(
     String path, {
     String? name,
     String? mimeType,
     String source = FileSource.userUpload,
     String folder = '',
+    bool hidden = false,
   }) async {
     final att = await AttachmentStore.instance.importPath(
       path,
@@ -231,6 +233,7 @@ class LibraryFileService {
       localPath: att.access.value,
       source: source,
       folder: folder,
+      hidden: hidden,
       createdAt: DateTime.now().millisecondsSinceEpoch,
     );
     await AppDatabase.instance.insertFile(file);
@@ -244,6 +247,7 @@ class LibraryFileService {
     String? mimeType,
     String source = FileSource.userUpload,
     String folder = '',
+    bool hidden = false,
   }) async {
     final att = await AttachmentStore.instance.importBytes(
       bytes,
@@ -261,6 +265,7 @@ class LibraryFileService {
       localPath: att.access.value,
       source: source,
       folder: folder,
+      hidden: hidden,
       createdAt: DateTime.now().millisecondsSinceEpoch,
     );
     await AppDatabase.instance.insertFile(file);
@@ -380,6 +385,19 @@ class LibraryFileService {
 
   /// 删除前引用检查（唯一实现）：委托 [countPathReferences]，
   /// 用该文件的 local_path（路径键）+ fileId（ID 键）统计 7 类来源。
+  /// 清理「对话内图片」（v17 hidden 文件）中已不再被任何地方引用的行：
+  /// 对话页移除草稿附件、删除对话/消息后调用。非 hidden 文件一律跳过；
+  /// 仍被引用的保留（同一图片可能同时挂在多条消息/草稿上）。
+  Future<void> deleteUnreferencedHiddenFiles(Iterable<String> fileIds) async {
+    for (final id in fileIds) {
+      final file = await AppDatabase.instance.getFileById(id);
+      if (file == null || !file.hidden) continue;
+      final refs = await countReferences(id);
+      if (refs.hasAny) continue;
+      await delete(id, force: true);
+    }
+  }
+
   Future<LibraryFileReferences> countReferences(String fileId) async {
     final file = await AppDatabase.instance.getFileById(fileId);
     if (file == null) {

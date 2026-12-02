@@ -57,6 +57,8 @@ Future<void> createSchema(Database db) async {
       "CREATE TABLE notes(id TEXT PRIMARY KEY, chapter_id TEXT NOT NULL, title TEXT NOT NULL, content TEXT NOT NULL DEFAULT '', content_format TEXT NOT NULL DEFAULT 'plain', attachments TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)");
   await createV8Tables(db);
   await createOpLogTable(db);
+  // v18：任务依赖表（deleteTasks / 删除快照会查它）
+  await createTaskDependenciesTable(db);
 }
 
 void main() {

@@ -90,9 +90,6 @@ class NotesPageState extends State<NotesPage> {
   /// 供外部（如底部导航切页）触发的公开刷新入口。
   Future<void> reload() => _reload();
 
-  /// 库页 FAB「新建笔记本」入口（ui-structure §4：领域主创建统一 FAB）。
-  Future<void> createNotebook() => _addNotebook();
-
   Future<void> _reload() async {
     final db = AppDatabase.instance;
     var notebooks = await db.getNotebooks();
@@ -220,9 +217,18 @@ class NotesPageState extends State<NotesPage> {
   @override
   Widget build(BuildContext context) {
     // ui-structure §3：分区页不持有 AppBar（由库页容器统一持有）。
+    // 2026-12（用户定稿）：主创建「新建笔记本」回到右下角 FAB，
+    // 库页 AppBar 与本区其它同功能入口一律移除。
     return Scaffold(
+      floatingActionButton: widget.pickMode
+          ? null
+          : FloatingActionButton(
+              tooltip: '新建笔记本',
+              onPressed: _addNotebook,
+              child: const Icon(Icons.add),
+            ),
       body: _notebooks.isEmpty
-          ? const Center(child: Text('暂无笔记本，点右上角新建'))
+          ? const Center(child: Text('暂无笔记本，点右下角 + 新建'))
           : ReorderableListView.builder(
               itemCount: _notebooks.length,
               onReorderItem: _onReorder,

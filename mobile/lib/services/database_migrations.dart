@@ -68,6 +68,7 @@ Future<void> createV8Tables(DatabaseExecutor db) async {
       local_path TEXT NOT NULL,
       source TEXT NOT NULL,
       folder TEXT NOT NULL DEFAULT '',
+      hidden INTEGER NOT NULL DEFAULT 0,
       created_at INTEGER NOT NULL
     )
   ''');
@@ -303,6 +304,49 @@ Future<void> migrateToV16(DatabaseExecutor db) async {
   ''');
   await db.execute(
       'CREATE INDEX IF NOT EXISTS idx_turn_checkpoints_conversation ON assistant_turn_checkpoints(conversation_id)');
+}
+
+/// v17（2026-12，用户定稿）：files.hidden —— 对话页单独上传的图片随对话
+/// 存储、不在库（文件分区/文件夹派生）中显示。PRAGMA 守卫保证幂等
+/// （onCreate 的新表已带该列时跳过）。
+Future<void> migrateToV17(DatabaseExecutor db) async {
+  final cols = await db.rawQuery('PRAGMA table_info(files)');
+  if (!cols.any((c) => c['name'] == 'hidden')) {
+    await db.execute(
+        'ALTER TABLE files ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0');
+  }
+}
+
+/// task_dependencies 建表（DB v18，2026-12 用户定稿「父子任务 → 依赖任务」）。
+/// 语义：task_id 依赖 depends_on_task_id —— 后者先完成，前者才就绪；
+/// 多对多，由服务层做环检测。onCreate 与 v18 迁移共用。
+Future<void> createTaskDependenciesTable(DatabaseExecutor db) async {
+  await db.execute('''
+    CREATE TABLE IF NOT EXISTS task_dependencies(
+      task_id TEXT NOT NULL,
+      depends_on_task_id TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY(task_id, depends_on_task_id)
+    )
+  ''');
+  await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_task_deps_on ON task_dependencies(depends_on_task_id)');
+}
+
+/// v18（2026-12，用户定稿）：父子任务（tasks.parent_id，仅一级树）改为
+/// 依赖任务（多对多 DAG）。存量父子关系按「父任务依赖子任务」落成依赖边
+/// （原语义就是子先完成父才完成），随后清空 parent_id —— 列保留不删
+/// （兼容旧存档回放），但 v18 起代码不再读写。
+/// 幂等：INSERT OR IGNORE + parent_id 置空可重复执行。
+Future<void> migrateToV18(DatabaseExecutor db) async {
+  await createTaskDependenciesTable(db);
+  final now = DateTime.now().millisecondsSinceEpoch;
+  await db.rawInsert(
+      'INSERT OR IGNORE INTO task_dependencies(task_id, depends_on_task_id, created_at) '
+      'SELECT parent_id, id, ? FROM tasks WHERE parent_id IS NOT NULL',
+      [now]);
+  await db.execute(
+      'UPDATE tasks SET parent_id = NULL WHERE parent_id IS NOT NULL');
 }
 /// op_log 建表（crdt.md §2.2/§7，DB v12）。onCreate 与 v12 迁移共用。
 Future<void> createOpLogTable(DatabaseExecutor db) async {

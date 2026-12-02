@@ -56,7 +56,8 @@ const List<ToolSpec> kToolSpecs = [
     description: '新建一个任务',
     paramsDoc: 'title(必填, 不超过20字); description; kind: point|range(默认point); '
         'startAt/endAt: 本地时间 "YYYY-MM-DDTHH:mm"(point只需startAt, 无时间可省略); '
-        'priority: important|normal|minor(默认normal); parentId: 父任务id(可选)',
+        'priority: important|normal|minor(默认normal); '
+        'dependsOn: 依赖任务id列表(可选, 这些任务先完成后本任务才就绪)',
     example:
         '{"tool":"task.create","args":{"title":"买菜","startAt":"2026-10-29T18:00"}}',
   ),

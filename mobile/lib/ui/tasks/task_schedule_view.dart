@@ -22,7 +22,7 @@ import '../shared/skeleton_list.dart';
 /// v3 阶段 4 变更：
 /// - 粒度不再由本组件内的段选器控制，改由 [granularity] 构造参数下发
 ///   （任务页顶部「列表/日/月/年/年度」切换）；
-/// - 详情面板跳父/子任务需要跨粒度时经 [onSwitchGranularity] 回调请求
+/// - 详情面板跳依赖/被依赖任务需要跨粒度时经 [onSwitchGranularity] 回调请求
 ///   宿主（任务页）切换视图模式。
 ///
 /// ui-structure §3/§6.2 收编：本视图不持有 AppBar（由任务页容器统一持有）；
@@ -510,13 +510,7 @@ class TaskScheduleViewState extends State<TaskScheduleView>
     if (result == null || !mounted) return;
     final db = AppDatabase.instance;
     if (result.deleted) {
-      // 删父任务前先把子任务升级为普通任务（parent_id 置空），
-      // 与删除合并为一个复合撤销（设计 §7）。
-      final children = await db.getChildTasks(task.id);
-      for (final c in children) {
-        await db.updateTask(c.copyWith(parentId: () => null));
-      }
-      // 删除前快照锚点行 + 受影响正文原文，撤销时整体复原。
+      // 删除前快照锚点行 + 依赖边（v18），撤销时整体复原。
       final snapshot = await db.snapshotTaskDeletion([task.id]);
       await db.deleteTasks([task.id]);
       UndoService.instance.register(
@@ -524,9 +518,6 @@ class TaskScheduleViewState extends State<TaskScheduleView>
         undo: () async {
           await db.insertTask(task);
           await db.restoreTaskDeletionSnapshot(snapshot);
-          for (final c in children) {
-            await db.updateTask(c);
-          }
         },
       );
       if (!mounted) return; // P3-5：删除后可能已离开页面
@@ -536,16 +527,11 @@ class TaskScheduleViewState extends State<TaskScheduleView>
       await reload();
       if (mounted) _showUndoSnack('已删除');
     } else if (result.task != null) {
-      if (result.parentExpanded != null) {
-        await db.updateTask(result.parentExpanded!);
-      }
       await db.updateTask(result.task!);
-      final parentBefore = result.parentBefore;
       UndoService.instance.register(
         label: '已保存',
         undo: () async {
           await db.updateTask(task);
-          if (parentBefore != null) await db.updateTask(parentBefore);
         },
       );
       _settleRevision++;
@@ -560,16 +546,11 @@ class TaskScheduleViewState extends State<TaskScheduleView>
     final task = result?.task;
     if (result == null || result.deleted || task == null || !mounted) return;
     final db = AppDatabase.instance;
-    if (result.parentExpanded != null) {
-      await db.updateTask(result.parentExpanded!);
-    }
     await db.insertTask(task);
-    final parentBefore = result.parentBefore;
     UndoService.instance.register(
       label: '已新建',
       undo: () async {
         await db.deleteTasks([task.id]);
-        if (parentBefore != null) await db.updateTask(parentBefore);
       },
     );
     _settleRevision++;
@@ -601,7 +582,7 @@ class TaskScheduleViewState extends State<TaskScheduleView>
         return reload();
       });
 
-  /// 详情面板中点父/子任务：按目标任务的尺度切换到能展示它的粒度并定位，
+  /// 详情面板中点依赖/被依赖任务：按目标任务的尺度切换到能展示它的粒度并定位，
   /// 选中并展示其详情。跨粒度时经 [TaskScheduleView.onSwitchGranularity]
   /// 请宿主换 mode（v3 阶段 4；年度尺度任务落到年度视图）。
   void _jumpToTask(Task t) {
@@ -914,6 +895,10 @@ class TaskScheduleViewState extends State<TaskScheduleView>
               onClose: () => setState(() => _detailMode = false),
               onEdit: () => _editTask(selected),
               onOpenTask: _jumpToTask,
+              onChanged: () async {
+                _settleRevision++; // 依赖边变更 → 图形 settle 过渡
+                await reload();
+              },
             ),
           ),
         ),

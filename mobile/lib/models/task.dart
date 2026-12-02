@@ -35,7 +35,9 @@ class Task {
   final bool isAnnual;
   final String? sourceMessageId;
 
-  /// 父任务（v2.2，可空，仅一级子任务）。
+  /// 旧父子任务字段（v2.2，仅一级子任务）。DB v18 起废弃：迁移已把存量
+  /// 父子关系转成 task_dependencies 依赖边并清空本列；列保留只为兼容
+  /// 旧存档回放，代码不再读写（甘特视图里读它的地方恒拿到 null）。
   final String? parentId;
   final String status;
   final int createdAt;

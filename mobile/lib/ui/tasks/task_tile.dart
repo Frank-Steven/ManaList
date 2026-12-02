@@ -63,23 +63,15 @@ String taskTimeSummary(Task task) {
 }
 
 /// 任务行（设计 §3；待办页/日程页底部板块共用）：行首 = 多选勾选（选择态）+
-/// 折叠箭头 + 优先级点；行尾 = 来源/归档按钮 + 完成勾选圆框（2026-11-01
+/// 优先级点；行尾 = 来源/归档按钮 + 完成勾选圆框（2026-11-01
 /// 打勾统一移到右边、多选统一移到左边）。中间 = 标题 + 尺度徽标 + 时间摘要。
-/// 子任务用 [indent] 缩进；有子任务的父行显示折叠箭头（[onToggleCollapse]）。
+/// v18：父子任务改为依赖任务后列表平铺，不再有缩进/折叠箭头。
 class TaskTile extends StatelessWidget {
   final Task task;
   final bool archived;
   final bool recent;
 
-  /// 子任务缩进宽度（0 = 顶级行）。
-  final double indent;
-
-  /// 是否有子任务（true 时显示折叠箭头）。
-  final bool hasChildren;
-  final bool collapsed;
-  final VoidCallback? onToggleCollapse;
-
-  /// 子任务进度（done, total）（设计 §3，v2.3）：行尾显示「已完成数/总数」。
+  /// 依赖进度（done, total）（v18 依赖任务）：行尾显示「已完成依赖数/总数」。
   final (int, int)? progress;
 
   /// 选中态（v2.3：详情面板跳转定位高亮）。
@@ -106,10 +98,6 @@ class TaskTile extends StatelessWidget {
     required this.task,
     this.archived = false,
     this.recent = false,
-    this.indent = 0,
-    this.hasChildren = false,
-    this.collapsed = false,
-    this.onToggleCollapse,
     this.progress,
     this.selected = false,
     required this.onTap,
@@ -150,7 +138,7 @@ class TaskTile extends StatelessWidget {
       onTap: onTap,
       onLongPress: onLongPress,
       child: Padding(
-        padding: EdgeInsets.only(left: 12 + indent, right: 12),
+        padding: const EdgeInsets.only(left: 12, right: 12),
         child: Padding(
           padding: const EdgeInsets.symmetric(vertical: 8),
           child: Row(
@@ -166,18 +154,6 @@ class TaskTile extends StatelessWidget {
                         : Icons.radio_button_unchecked,
                     size: 20,
                     color: multiSelected ? scheme.primary : scheme.outline,
-                  ),
-                ),
-              if (hasChildren)
-                GestureDetector(
-                  onTap: onToggleCollapse,
-                  child: Padding(
-                    padding: const EdgeInsets.only(right: 2),
-                    child: Icon(
-                      collapsed ? Icons.chevron_right : Icons.expand_more,
-                      size: 18,
-                      color: scheme.onSurfaceVariant,
-                    ),
                   ),
                 ),
               Container(

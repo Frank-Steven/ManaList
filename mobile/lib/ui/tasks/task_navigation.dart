@@ -15,7 +15,7 @@ import 'task_editor.dart';
 ///   跳消息详情 / 章节笔记列表 / 库·文件区。
 
 /// 任务详情底部弹出（锚点 chip 点击的落点）。编辑走任务编辑器；
-/// 父/子任务点击再叠一层详情。
+/// 依赖/被依赖任务点击再叠一层详情（v18 依赖任务，取代父/子任务）。
 Future<void> showTaskDetailSheet(BuildContext context, Task task) {
   return showModalBottomSheet<void>(
     context: context,

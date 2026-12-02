@@ -212,7 +212,9 @@ class _ChatInputBarState extends State<ChatInputBar> {
                       border: Border.all(color: cs.outlineVariant),
                     ),
                     child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.end,
+                      // 2026-12（用户反馈）：附件/相册图标在胶囊内**竖直居中**，
+                      // 不再贴底（多行输入时图标随胶囊高度居中，单行时与文字行对齐）。
+                      crossAxisAlignment: CrossAxisAlignment.center,
                       children: [
                         IconButton(
                           tooltip: '添加附件（笔记/消息/文件）',

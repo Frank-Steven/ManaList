@@ -72,6 +72,8 @@ Future<void> createBaseTables(Database db) async {
   await createV8Tables(db);
   // v12：写路径（任务/优先级/锚点/笔记内容）双写 op_log
   await createOpLogTable(db);
+  // v18：任务依赖表（deleteTasks / 删除快照会查它）
+  await createTaskDependenciesTable(db);
 }
 
 Future<void> insertMessage(Database db, String id, String body) =>

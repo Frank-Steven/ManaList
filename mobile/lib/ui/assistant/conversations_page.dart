@@ -8,6 +8,7 @@ import '../../services/ai_client.dart';
 import '../../services/assistant/assistant_client.dart';
 import '../../services/assistant/assistant_service.dart';
 import '../../services/database.dart';
+import '../../services/library_file_service.dart';
 import 'approvals_page.dart';
 import 'demo/assistant_components_demo_page.dart';
 import 'chat_page.dart';
@@ -394,7 +395,11 @@ class ConversationsPageState extends State<ConversationsPage> {
   }
 
   Future<void> _deleteConfirmed(Conversation conv) async {
+    // v17：先收集对话引用的文件附件，删对话后清理不再被引用的对话内图片
+    final fileIds =
+        await AppDatabase.instance.conversationFileAttachmentIds(conv.id);
     await AppDatabase.instance.deleteConversation(conv.id);
+    await LibraryFileService.instance.deleteUnreferencedHiddenFiles(fileIds);
     await reload();
   }
 

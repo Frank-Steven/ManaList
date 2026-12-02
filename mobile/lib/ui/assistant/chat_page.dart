@@ -587,6 +587,8 @@ class ChatPageState extends State<ChatPage> {
 
   /// F03 Step1（2026-11-03）：从相册多选截图 → 逐张复制进 attachment_store，
   /// 元数据写入 files 表，再加入当前对话的草稿附件。
+  /// v17（2026-12，用户定稿）：对话内上传的图片 `hidden: true` —— 随对话
+  /// 存储、不在库（文件分区）中显示；不再被任何消息/草稿引用时自动清理。
   ///
   /// 约束：单批最多 [maxScreenshotsPerBatch] 张（超出部分提示分批添加）；
   /// 逐张失败不阻塞其它图，失败数与超限数都会通过 SnackBar 可见反馈。
@@ -610,6 +612,7 @@ class ChatPageState extends State<ChatPage> {
         x.path,
         name: x.name,
         mimeType: x.mimeType,
+        hidden: true,
       );
       if (file == null) {
         failed++;
@@ -637,6 +640,11 @@ class ChatPageState extends State<ChatPage> {
     setState(() => _pendingAttachments.remove(a));
     AppDatabase.instance.setConversationDraftAttachments(
         _conversation.id, _pendingAttachments);
+    // v17：对话内图片（hidden）从草稿移除且不再被引用时清理，不留下孤儿文件
+    if (a.type == ChatAttachmentType.file) {
+      unawaited(
+          LibraryFileService.instance.deleteUnreferencedHiddenFiles([a.id]));
+    }
   }
 
   void _showSnack(String text) {
@@ -777,7 +785,11 @@ class ChatPageState extends State<ChatPage> {
       ),
     );
     if (confirm != true || !mounted) return;
+    // v17：先收集对话引用的文件附件，删对话后清理不再被引用的对话内图片
+    final fileIds = await AppDatabase.instance
+        .conversationFileAttachmentIds(_conversation.id);
     await AppDatabase.instance.deleteConversation(_conversation.id);
+    await LibraryFileService.instance.deleteUnreferencedHiddenFiles(fileIds);
     if (!mounted) return;
     // §5.1 主页模式没有可 pop 的路由：由容器切换到新建草稿。
     if (widget.onDeleted != null) {

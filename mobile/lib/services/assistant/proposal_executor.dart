@@ -370,12 +370,17 @@ class ProposalExecutor {
           startAt: _parseLocalMs(args['startAt']),
           endAt: _parseLocalMs(args['endAt']),
           priority: args['priority'] as String? ?? TaskPriority.normal,
-          parentId: args['parentId'] as String?,
           status: TaskStatus.active,
           createdAt: now,
           updatedAt: now,
         );
         await db.insertTask(task);
+        // v18：dependsOn 依赖列表 → 依赖边（校验已保证存在；新任务不可能成环，
+        // 但 addTaskDependency 自带防御，失败边静默跳过不阻塞创建）。
+        for (final depId
+            in (args['dependsOn'] as List?)?.cast<String>() ?? const <String>[]) {
+          await db.addTaskDependency(task.id, depId, actor: actor);
+        }
         return (
           ProposalExecution(true, '已创建任务「${task.title}」（${task.id}）'),
           {'op': 'task.delete', 'taskId': task.id},

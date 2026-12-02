@@ -91,6 +91,10 @@ bool lwwWins(OpStamp candidate, OpStamp? current) {
 /// 目标寻址串（crdt.md §2.2 target 列）。
 String taskFieldTarget(String taskId, String field) => 'tasks:$taskId:$field';
 String taskPrefix(String taskId) => 'tasks:$taskId:';
+
+/// 依赖边寻址串（v18 任务依赖，OR-Set 语义同锚点）。
+String taskDependencyTarget(String taskId, String dependsOnTaskId) =>
+    'task_deps:$taskId:$dependsOnTaskId';
 String messageFieldTarget(String messageId, String field) =>
     'messages:$messageId:$field';
 String noteFieldTarget(String noteId, String field) => 'notes:$noteId:$field';

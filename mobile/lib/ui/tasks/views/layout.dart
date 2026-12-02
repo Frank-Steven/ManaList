@@ -18,7 +18,8 @@ class YearLaneItem {
   /// 泳道内槽位，0 起往下。
   final int slot;
 
-  /// 子任务（设计 §1.2/§3）：父任务在同泳道时与父同槽，画更小节点/更细线段。
+  /// 旧父子任务叠加标记（设计 §1.2/§3）：父任务在同泳道时与父同槽。
+  /// v18 起 parent_id 恒为 null，本标记恒 false（旧存档回放的兼容路径）。
   final bool isSubtask;
 
   const YearLaneItem({

@@ -230,7 +230,14 @@ class TaskDeletionSnapshot {
   final List<TaskAnchor> anchors;
   final List<TaskDeletionBodySnapshot> bodies;
 
-  const TaskDeletionSnapshot({required this.anchors, required this.bodies});
+  /// 删除时被级联清掉的依赖边（v18）：{'task_id','depends_on_task_id','created_at'}。
+  final List<Map<String, Object?>> dependencies;
+
+  const TaskDeletionSnapshot({
+    required this.anchors,
+    required this.bodies,
+    this.dependencies = const [],
+  });
 
   factory TaskDeletionSnapshot.fromJson(Map<String, dynamic> json) =>
       TaskDeletionSnapshot(
@@ -243,11 +250,16 @@ class TaskDeletionSnapshot {
             TaskDeletionBodySnapshot.fromJson(
                 (b as Map).cast<String, dynamic>()),
         ],
+        dependencies: [
+          for (final d in (json['dependencies'] as List?) ?? const [])
+            (d as Map).cast<String, Object?>(),
+        ],
       );
 
   Map<String, dynamic> toJson() => {
         'anchors': [for (final a in anchors) a.toJson()],
         'bodies': [for (final b in bodies) b.toJson()],
+        'dependencies': dependencies,
       };
 }
 
@@ -258,7 +270,7 @@ class AppDatabase {
   static const defaultMessageLimit = 500;
 
   /// 库结构版本（A6/R03：v16 增回合检查点表）。测试可直接断言它被升到 16。
-  static const dbVersion = 16;
+  static const dbVersion = 18;
 
   /// B46：撤销备份 TTL（与 UndoService 的 10 秒撤销窗口一致）。
   static const undoBackupTtl = Duration(seconds: 10);
@@ -476,6 +488,14 @@ class AppDatabase {
       // v16（R03-A6）：回合检查点表（崩溃/被杀后恢复在途回合）。
       await migrateToV16(db);
     }
+    if (oldVersion < 17) {
+      // v17（2026-12）：files.hidden —— 对话内上传的图片随对话存储、不进库。
+      await migrateToV17(db);
+    }
+    if (oldVersion < 18) {
+      // v18（2026-12）：父子任务（parent_id）→ 依赖任务（task_dependencies DAG）。
+      await migrateToV18(db);
+    }
   }
 
   /// 拆分系统折叠通知留下的存量消息：body 形如 "[5条]周辰羽: 。"、
@@ -566,6 +586,8 @@ class AppDatabase {
     await migrateToV15(db);
     // v16 起初始建库直接带上回合检查点表（R03-A6）
     await migrateToV16(db);
+    // v18 起初始建库直接带上任务依赖表（父子任务 → 依赖任务）
+    await createTaskDependenciesTable(db);
   }
 
   /// v2 数据层建表（设计 §1.1 messages、§1.2 tasks、§1.3 笔记三级）。
@@ -1515,29 +1537,123 @@ class AppDatabase {
     return rows.map(Task.fromRow).toList();
   }
 
-  /// 子任务（设计 §1.2：parent_id 仅一级）。
-  Future<List<Task>> getChildTasks(String parentId) async {
+  // ---- v18：任务依赖（task_dependencies，多对多 DAG，取代父子任务） ----
+  //
+  // 语义：task_id 依赖 depends_on_task_id —— 依赖项先完成，本任务才就绪。
+  // 旧 parent_id 列保留不删（兼容旧存档回放），v18 起代码不再读写。
+
+  /// 全部依赖边（task_id 依赖 depends_on_task_id），依赖关系图/进度统计用。
+  Future<List<(String, String)>> getTaskDependencyEdges() async {
     final db = await database;
-    final rows = await db.query('tasks',
-        where: 'parent_id = ?', whereArgs: [parentId], orderBy: 'start_at ASC');
+    final rows = await db.query('task_dependencies',
+        columns: ['task_id', 'depends_on_task_id']);
+    return [
+      for (final r in rows)
+        (r['task_id'] as String, r['depends_on_task_id'] as String),
+    ];
+  }
+
+  /// 本任务依赖的任务（需先完成），按开始时间升序。
+  Future<List<Task>> getTaskDependencies(String taskId) async {
+    final db = await database;
+    final rows = await db.rawQuery(
+        'SELECT t.* FROM tasks t JOIN task_dependencies d '
+        'ON t.id = d.depends_on_task_id WHERE d.task_id = ? '
+        'ORDER BY t.start_at IS NULL, t.start_at ASC',
+        [taskId]);
     return rows.map(Task.fromRow).toList();
   }
 
-  /// 全部父任务的直接子任务进度：parentId -> (done, total)（设计 §3，v2.3）。
-  Future<Map<String, (int, int)>> getSubtaskProgress() async {
+  /// 依赖本任务的任务（本任务完成后它们才就绪），按开始时间升序。
+  Future<List<Task>> getTaskDependents(String taskId) async {
     final db = await database;
-    final rows = await db.query('tasks',
-        columns: ['parent_id', 'status'], where: 'parent_id IS NOT NULL');
+    final rows = await db.rawQuery(
+        'SELECT t.* FROM tasks t JOIN task_dependencies d '
+        'ON t.id = d.task_id WHERE d.depends_on_task_id = ? '
+        'ORDER BY t.start_at IS NULL, t.start_at ASC',
+        [taskId]);
+    return rows.map(Task.fromRow).toList();
+  }
+
+  /// 全部任务的依赖进度：taskId -> (已完成依赖数, 依赖总数)（行尾徽标用，
+  /// 取代 v2.3 的子任务进度）。
+  Future<Map<String, (int, int)>> getDependencyProgress() async {
+    final db = await database;
+    final rows = await db.rawQuery(
+        'SELECT d.task_id AS task_id, t.status AS status '
+        'FROM task_dependencies d JOIN tasks t ON t.id = d.depends_on_task_id');
     final result = <String, (int, int)>{};
     for (final r in rows) {
-      final p = r['parent_id'] as String;
-      final cur = result[p] ?? (0, 0);
-      result[p] = (
+      final id = r['task_id'] as String;
+      final cur = result[id] ?? (0, 0);
+      result[id] = (
         cur.$1 + (r['status'] == TaskStatus.done ? 1 : 0),
         cur.$2 + 1,
       );
     }
     return result;
+  }
+
+  /// 沿「依赖方向」从 [from] 出发可达 [target] 则存在路径（环检测用）。
+  Future<bool> _dependencyPathExists(String from, String target) async {
+    final db = await database;
+    final visited = <String>{from};
+    var frontier = [from];
+    while (frontier.isNotEmpty) {
+      final placeholders = List.filled(frontier.length, '?').join(',');
+      final rows = await db.query('task_dependencies',
+          columns: ['depends_on_task_id'],
+          where: 'task_id IN ($placeholders)',
+          whereArgs: frontier);
+      final next = <String>[];
+      for (final r in rows) {
+        final id = r['depends_on_task_id'] as String;
+        if (id == target) return true;
+        if (visited.add(id)) next.add(id);
+      }
+      frontier = next;
+    }
+    return false;
+  }
+
+  /// 加依赖边（[taskId] 依赖 [dependsOnId]）。
+  /// 自环、重复边、会形成依赖环时返回 false（不写库）。
+  Future<bool> addTaskDependency(String taskId, String dependsOnId,
+      {String actor = OpActor.user}) async {
+    if (taskId == dependsOnId) return false;
+    final db = await database;
+    final dup = await db.query('task_dependencies',
+        where: 'task_id = ? AND depends_on_task_id = ?',
+        whereArgs: [taskId, dependsOnId],
+        limit: 1);
+    if (dup.isNotEmpty) return false;
+    // 新边 taskId → dependsOnId 成环 ⟺ dependsOnId 已可达 taskId
+    if (await _dependencyPathExists(dependsOnId, taskId)) return false;
+    await db.insert('task_dependencies', {
+      'task_id': taskId,
+      'depends_on_task_id': dependsOnId,
+      'created_at': DateTime.now().millisecondsSinceEpoch,
+    });
+    await recordOp(
+        actor: actor,
+        target: taskDependencyTarget(taskId, dependsOnId),
+        kind: OpKind.orAdd,
+        payload: {'taskId': taskId, 'dependsOnTaskId': dependsOnId});
+    return true;
+  }
+
+  /// 删依赖边（不存在也静默成功）。
+  Future<void> removeTaskDependency(String taskId, String dependsOnId,
+      {String actor = OpActor.user}) async {
+    final db = await database;
+    await db.delete('task_dependencies',
+        where: 'task_id = ? AND depends_on_task_id = ?',
+        whereArgs: [taskId, dependsOnId]);
+    await recordOp(
+        actor: actor,
+        target: taskDependencyTarget(taskId, dependsOnId),
+        kind: OpKind.orRemove,
+        payload: {'taskId': taskId, 'dependsOnTaskId': dependsOnId});
   }
 
   Future<void> setTaskStatus(List<String> ids, String status,
@@ -1558,8 +1674,8 @@ class AppDatabase {
   }
 
   /// 删除任务：锚点行级联删除（对象级锚点不入正文，无需残迹化，
-  /// anchors-v2.md §2），再删任务行，同一事务；每任务落 tombstone op
-  /// （crdt.md §4.2）。
+  /// anchors-v2.md §2），依赖边（v18：两个方向）一并清除，再删任务行，
+  /// 同一事务；每任务落 tombstone op（crdt.md §4.2）。
   ///
   /// 需要可撤销的调用方：删除前先 [snapshotTaskDeletion]，撤销时
   /// [restoreTaskDeletionSnapshot] + 回插任务行。
@@ -1571,6 +1687,9 @@ class AppDatabase {
     await db.transaction((txn) async {
       await txn.delete('task_anchors',
           where: 'task_id IN ($placeholders)', whereArgs: ids);
+      await txn.delete('task_dependencies',
+          where: 'task_id IN ($placeholders) OR depends_on_task_id IN ($placeholders)',
+          whereArgs: [...ids, ...ids]);
       await txn.delete('tasks', where: 'id IN ($placeholders)', whereArgs: ids);
     });
     for (final id in ids) {
@@ -1584,7 +1703,8 @@ class AppDatabase {
     _rescheduleReminders();
   }
 
-  /// 删除任务前的锚点快照（撤销用）：[taskIds] 全部任务的锚点行。
+  /// 删除任务前的锚点 + 依赖边快照（撤销用）：[taskIds] 全部任务的锚点行，
+  /// 以及任一方向涉及这些任务的依赖边（v18）。
   /// v12 起锚点不入正文（anchors-v2.md §2），正文不受任务删除影响，
   /// bodies 恒为空；旧版撤销 payload 中的 bodies 仍由 restore 兼容处理
   /// （回写前剥离 marker）。
@@ -1599,13 +1719,27 @@ class AppDatabase {
           where: 'task_id = ?', whereArgs: [id], orderBy: 'created_at ASC');
       anchors.addAll(rows.map(_anchorFromRow));
     }
-    return TaskDeletionSnapshot(anchors: anchors, bodies: const []);
+    final dependencies = <Map<String, Object?>>[];
+    if (taskIds.isNotEmpty) {
+      final placeholders = List.filled(taskIds.length, '?').join(',');
+      final rows = await db.query('task_dependencies',
+          where:
+              'task_id IN ($placeholders) OR depends_on_task_id IN ($placeholders)',
+          whereArgs: [...taskIds, ...taskIds]);
+      dependencies.addAll(rows);
+    }
+    return TaskDeletionSnapshot(
+        anchors: anchors, bodies: const [], dependencies: dependencies);
   }
 
   /// 撤销删除：锚点行原样回插（任务行本身由调用方回插）。
   /// 旧版快照中的 bodies（含行内 marker 的正文）回写前剥离 marker。
   Future<void> restoreTaskDeletionSnapshot(TaskDeletionSnapshot snap) async {
-    if (snap.anchors.isEmpty && snap.bodies.isEmpty) return;
+    if (snap.anchors.isEmpty &&
+        snap.bodies.isEmpty &&
+        snap.dependencies.isEmpty) {
+      return;
+    }
     final db = await database;
     await db.transaction((txn) async {
       for (final b in snap.bodies) {
@@ -1645,6 +1779,12 @@ class AppDatabase {
       for (final a in snap.anchors) {
         await txn.insert('task_anchors', _anchorToRow(a),
             conflictAlgorithm: ConflictAlgorithm.replace);
+      }
+      // v18：依赖边整体回插（任务行已由调用方先回插；两端可能涉及未删任务，
+      // INSERT OR IGNORE 防与现存边主键冲突）。
+      for (final d in snap.dependencies) {
+        await txn.insert('task_dependencies', d,
+            conflictAlgorithm: ConflictAlgorithm.ignore);
       }
     });
   }
@@ -1826,29 +1966,38 @@ class AppDatabase {
   }
 
   /// 某个文件夹（v9，'' = 根目录）下的直接文件，按创建时间倒序。
+  /// v17：hidden 行（对话内上传的图片）不进库列表。
   Future<List<LibraryFile>> getFilesInFolder(String folder) async {
     final db = await database;
     final rows = await db.query('files',
-        where: 'folder = ?', whereArgs: [folder], orderBy: 'created_at DESC');
+        where: 'folder = ? AND hidden = 0',
+        whereArgs: [folder],
+        orderBy: 'created_at DESC');
     return rows.map(LibraryFile.fromRow).toList();
   }
 
   /// 某个文件夹及其全部后代文件夹下的文件（2026-11-01 文件夹整选用）。
+  /// v17：hidden 行（对话内上传的图片）不参与整选。
   Future<List<LibraryFile>> getFilesUnderFolder(String folder) async {
-    if (folder.isEmpty) return getFiles();
     final db = await database;
+    if (folder.isEmpty) {
+      final rows = await db.query('files',
+          where: 'hidden = 0', orderBy: 'created_at DESC');
+      return rows.map(LibraryFile.fromRow).toList();
+    }
     final rows = await db.query('files',
-        where: 'folder = ? OR folder LIKE ?',
+        where: '(folder = ? OR folder LIKE ?) AND hidden = 0',
         whereArgs: [folder, '$folder/%'],
         orderBy: 'created_at DESC');
     return rows.map(LibraryFile.fromRow).toList();
   }
 
   /// 全部非空文件夹路径（去重，按字典序；文件夹是虚拟的，由文件 folder 字段派生）。
+  /// v17：hidden 行不参与文件夹派生（防御：对话内图片 folder 恒为 ''）。
   Future<List<String>> getFileFolders() async {
     final db = await database;
     final rows = await db.rawQuery(
-        "SELECT DISTINCT folder FROM files WHERE folder != '' ORDER BY folder ASC");
+        "SELECT DISTINCT folder FROM files WHERE folder != '' AND hidden = 0 ORDER BY folder ASC");
     return [for (final r in rows) r['folder'] as String];
   }
 
@@ -2090,6 +2239,40 @@ class AppDatabase {
         {'draft_attachments': jsonEncode(current.map((e) => e.toJson()).toList())},
         where: 'id = ?', whereArgs: [id]);
     return current;
+  }
+
+  /// 对话引用的全部文件附件 id（聊天消息附件 + 草稿附件，去重）。
+  /// 删除对话**之前**收集，之后交给
+  /// [LibraryFileService.deleteUnreferencedHiddenFiles] 清理对话内图片（v17）。
+  Future<List<String>> conversationFileAttachmentIds(String id) async {
+    final db = await database;
+    final ids = <String>{};
+    void collect(String? raw) {
+      if (raw == null || raw.isEmpty || raw == '[]') return;
+      try {
+        for (final a in jsonDecode(raw) as List) {
+          if (a is Map && a['type'] == 'file' && a['id'] is String) {
+            ids.add(a['id'] as String);
+          }
+        }
+      } catch (_) {
+        // 单行解析失败不阻塞收集（保守：漏收只是少清理，不会误删）
+      }
+    }
+
+    final msgRows = await db.query('chat_messages',
+        columns: ['attachments'],
+        where: 'conversation_id = ?',
+        whereArgs: [id]);
+    for (final r in msgRows) {
+      collect(r['attachments'] as String?);
+    }
+    final convRows = await db.query('conversations',
+        columns: ['draft_attachments'], where: 'id = ?', whereArgs: [id]);
+    for (final r in convRows) {
+      collect(r['draft_attachments'] as String?);
+    }
+    return ids.toList();
   }
 
   /// 删除对话：chat_messages 级联删（应用层）；change_proposals 松耦合，

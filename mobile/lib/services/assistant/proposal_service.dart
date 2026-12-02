@@ -248,11 +248,14 @@ class ProposalService {
         if (args['kind'] == TaskKind.range && args['endAt'] == null) {
           return 'range 任务需要 endAt';
         }
-        final parentId = args['parentId'];
-        if (parentId != null &&
-            (parentId is! String ||
-                await db.getTaskById(parentId) == null)) {
-          return '父任务不存在: $parentId';
+        final dependsOn = args['dependsOn'];
+        if (dependsOn != null) {
+          if (dependsOn is! List) return 'dependsOn 必须是任务 id 列表';
+          for (final depId in dependsOn) {
+            if (depId is! String || await db.getTaskById(depId) == null) {
+              return '依赖任务不存在: $depId';
+            }
+          }
         }
         return null;
 

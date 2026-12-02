@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../services/app_ui_state.dart';
 import '../../services/database.dart';
+import 'task_dependency_graph_page.dart';
 import 'task_list_view.dart';
 import 'task_schedule_view.dart';
 
@@ -140,6 +141,21 @@ class TasksPageState extends State<TasksPage>
       appBar: AppBar(
         title: const Text('任务'),
         actions: [
+          // 依赖关系图（v18）：整图浏览任务依赖；点节点回列表定位高亮
+          IconButton(
+            tooltip: '依赖关系图',
+            icon: const Icon(Icons.account_tree_outlined),
+            onPressed: () {
+              Navigator.of(context).push(MaterialPageRoute(
+                builder: (graphContext) => TaskDependencyGraphPage(
+                  onOpenTask: (t) {
+                    Navigator.of(graphContext).pop();
+                    AppUiState.instance.requestTaskFocus(t.id);
+                  },
+                ),
+              ));
+            },
+          ),
           // 视图级操作上收（ui-structure §6.2）：「现在」仅甘特模式显示。
           if (_mode != 0)
             TextButton(

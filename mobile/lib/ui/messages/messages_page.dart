@@ -439,9 +439,6 @@ class MessagesPageState extends State<MessagesPage> {
     );
     final task = result?.task;
     if (task == null) return;
-    if (result!.parentExpanded != null) {
-      await _db.updateTask(result.parentExpanded!);
-    }
     await _db.insertTask(task);
     // 消息 ↔ 任务关联落为对象级锚点（只落 task_anchors 表，不动正文）
     final anchorResult = await AnchorService.instance.insertAnchor(
@@ -449,7 +446,6 @@ class MessagesPageState extends State<MessagesPage> {
         targetType: AnchorTargetType.message,
         targetId: msg.id);
     final anchorId = anchorResult.anchor?.id;
-    final parentBefore = result.parentBefore;
     UndoService.instance.register(
       label: '已创建任务',
       undo: () async {
@@ -457,7 +453,6 @@ class MessagesPageState extends State<MessagesPage> {
           await AnchorService.instance.removeAnchor(anchorId);
         }
         await _db.deleteTasks([task.id]);
-        if (parentBefore != null) await _db.updateTask(parentBefore);
       },
     );
     if (!mounted) return;
@@ -465,13 +460,9 @@ class MessagesPageState extends State<MessagesPage> {
     await reload();
   }
 
-  /// 取消选中消息各自关联的任务（删除任务并清除链接）；撤销整体回滚。
-  /// 删父任务前先把其子任务升级为普通任务（parent_id 置空），
-  /// 与删除合并为同一个复合撤销（设计 §7）。
-  /// 取消选中消息各自关联的**全部**任务（v8：一条消息可被多个锚点连接）。
-  /// 删父任务前先把其子任务升级为普通任务（parent_id 置空），与删除合并为同一复合撤销。
-  /// deleteTasks 会先残迹化锚点（正文 marker 变 [任务:标题] 纯文本）；
-  /// 删除前快照锚点行 + 受影响正文原文，撤销时整体复原（marker 精确回写）。
+  /// 取消选中消息各自关联的**全部**任务（v8：一条消息可被多个锚点连接）；
+  /// 撤销整体回滚。v18 起依赖边随删除级联清除（deleteTasks 事务内）；
+  /// 删除前完整快照锚点行 + 依赖边，撤销时整体复原。
   Future<void> _deleteLinkedTasks(List<Message> targets) async {
     // (消息, 该消息锚点连接的任务列表)
     final pairs = <(Message, List<Task>)>[];
@@ -484,22 +475,11 @@ class MessagesPageState extends State<MessagesPage> {
       }
       pairs.add((m, tasks));
     }
-    final childrenOf = <String, List<Task>>{};
-    for (final (_, tasks) in pairs) {
-      for (final t in tasks) {
-        final children = await _db.getChildTasks(t.id);
-        if (children.isEmpty) continue;
-        childrenOf[t.id] = children;
-        for (final c in children) {
-          await _db.updateTask(c.copyWith(parentId: () => null));
-        }
-      }
-    }
     final allIds = [
       for (final (_, tasks) in pairs)
         for (final t in tasks) t.id,
     ];
-    // 删除前完整快照：锚点行 + 受影响正文原文（撤销整体复原）。
+    // 删除前完整快照：锚点行 + 依赖边（撤销整体复原）。
     final snapshot = await _db.snapshotTaskDeletion(allIds);
     if (allIds.isNotEmpty) await _db.deleteTasks(allIds);
     UndoService.instance.register(
@@ -511,11 +491,6 @@ class MessagesPageState extends State<MessagesPage> {
           }
         }
         await _db.restoreTaskDeletionSnapshot(snapshot);
-        for (final children in childrenOf.values) {
-          for (final c in children) {
-            await _db.updateTask(c);
-          }
-        }
       },
     );
   }
@@ -802,6 +777,10 @@ class MessagesPageState extends State<MessagesPage> {
 
   Widget _buildFilterRow(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    // 间距口径（2026-12）：整行任意相邻两个**视觉元素**的间隔统一为 12px。
+    // 圆形 _IconChip 命中区 48、视觉 36 → 左右各带 6px 透明区，
+    // 因此圆钮之间不再叠加 Padding（6+6=12）；分隔线/时间胶囊这类
+    // 视觉即边界的元素用 Padding 补齐到 12。
     return SizedBox(
       height: 48,
       child: ListView(
@@ -810,31 +789,29 @@ class MessagesPageState extends State<MessagesPage> {
         children: [
           for (final key in kDisplayGroupOrder)
             Center(
-              child: Padding(
-                padding: const EdgeInsets.only(right: 8),
-                // 纯图标筛选（2026-11-01 第三批）：文字收进 Tooltip
-                child: _IconChip(
-                  tooltip: messageGroupLabel(key),
-                  selected: _groupFilter.contains(key),
-                  onTap: () {
-                    // F3 §3.1-4：选择切换 = 轻振
-                    HapticFeedback.selectionClick();
-                    setState(() {
-                      if (_groupFilter.contains(key)) {
-                        _groupFilter.remove(key);
-                      } else {
-                        _groupFilter.add(key);
-                      }
-                    });
-                  },
-                  child: Icon(messageGroupIcon(key), size: 18),
-                ),
+              // 纯图标筛选（2026-11-01 第三批）：文字收进 Tooltip
+              child: _IconChip(
+                tooltip: messageGroupLabel(key),
+                selected: _groupFilter.contains(key),
+                onTap: () {
+                  // F3 §3.1-4：选择切换 = 轻振
+                  HapticFeedback.selectionClick();
+                  setState(() {
+                    if (_groupFilter.contains(key)) {
+                      _groupFilter.remove(key);
+                    } else {
+                      _groupFilter.add(key);
+                    }
+                  });
+                },
+                child: Icon(messageGroupIcon(key), size: 18),
               ),
             ),
           if (_sources.isNotEmpty)
             Center(
+              // 左 6：与前一个圆钮的透明区凑成 12；右 12：到应用胶囊的视觉边界
               child: Padding(
-                padding: const EdgeInsets.only(right: 8),
+                padding: const EdgeInsets.only(left: 6, right: 12),
                 child:
                     Container(width: 1, height: 24, color: cs.outlineVariant),
               ),
@@ -844,8 +821,9 @@ class MessagesPageState extends State<MessagesPage> {
           if (_sources.isNotEmpty) _buildAppFilterButton(cs),
           // F18：时间范围筛选（未激活 = 日历+文字；激活 = MM/dd-MM/dd + ✕）
           Center(
+            // 左 6：与应用胶囊的右 6 凑成 12；无应用筛选时与圆钮透明区凑成 12
             child: Padding(
-              padding: const EdgeInsets.only(right: 8),
+              padding: const EdgeInsets.only(left: 6, right: 12),
               child: _TimeFilterChip(
                 range: _timeRange,
                 onTap: _showTimeRangeSheet,
@@ -869,7 +847,8 @@ class MessagesPageState extends State<MessagesPage> {
         .toList();
     return Center(
       child: Padding(
-        padding: const EdgeInsets.only(right: 8),
+        // 右 6：与时间胶囊的左 6 凑成统一的 12px 视觉间隔
+        padding: const EdgeInsets.only(right: 6),
         child: _IconChip(
           tooltip: active ? '已选 ${_appFilter.length} 个应用' : '按应用筛选',
           selected: active,
