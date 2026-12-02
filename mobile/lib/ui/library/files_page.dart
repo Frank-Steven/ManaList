@@ -1073,12 +1073,16 @@ class FilesPageState extends State<FilesPage> {
   /// 卡片模式（grid）：文件夹大卡 + 文件缩略图卡，点击行为与列表一致。
   Widget _buildGrid({ScrollController? scrollController}) {
     final itemCount = _view.folders.length + _view.files.length;
+    // ux-improvements §7：列数按宽度算（目标卡宽 ~160dp），
+    // 横屏/宽屏不再死守竖屏 3 列。
+    final crossAxisCount =
+        (MediaQuery.sizeOf(context).width / 160).floor().clamp(3, 8);
     return GridView.builder(
       controller: scrollController,
       physics: const AlwaysScrollableScrollPhysics(),
       padding: const EdgeInsets.all(12),
-      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: 3,
+      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+        crossAxisCount: crossAxisCount,
         mainAxisSpacing: 8,
         crossAxisSpacing: 8,
         childAspectRatio: 0.82,

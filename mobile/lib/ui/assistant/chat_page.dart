@@ -19,6 +19,7 @@ import '../../services/library_file_service.dart';
 import '../../services/context_window.dart';
 import '../../services/model_capabilities.dart';
 import '../library/files_page.dart' show libraryFileIcon;
+import '../shared/breakpoints.dart';
 import 'model_picker.dart';
 import 'attachment_picker.dart';
 import 'conversation_export.dart';
@@ -1252,68 +1253,80 @@ class ChatPageState extends State<ChatPage> {
             child: GestureDetector(
               behavior: HitTestBehavior.translucent,
               onTap: () => FocusScope.of(context).unfocus(),
-              child: empty ? _buildEmpty(cs) : _buildMessageList(cs),
+              // ux-improvements §7：宽屏阅读限宽居中（compact 零包装）。
+              child: centerConstrained(
+                  context, empty ? _buildEmpty(cs) : _buildMessageList(cs)),
             ),
           ),
-          // F21 第②阶段：全页唯一主进行态条——固定在消息流与输入栏之间，
-          // 不随消息滚走；停止键唯一在这里。
-          TurnActivityBar(
-            phase: _phase,
-            // B22：显式门控——回合结束后即使 phase 残留也不再显示进行中。
-            active: _busy,
-            completedSteps: _completedToolSteps,
-            onStop: _busy ? _cancel : null,
-          ),
-          // ux-improvements §5.3：待确认提案托盘——胶囊行上方常驻，原地审批。
-          if (_pendingProposals.isNotEmpty)
-            ProposalTray(
-              proposals: _pendingProposals,
-              busy: _proposalBusy,
-              onApprove: _approveProposal,
-              onReject: _rejectProposal,
-            ),
-          // F36 方案A：胶囊行（模型胶囊最左 + 思考强度胶囊 + 右侧上下文圆环）。
-          ReasoningPillRow(
-            modelLabel: _modelLabel,
-            onModelTap: _switchModel,
-            reasoningText: reasoningPillText(_effectiveReasoning),
-            reasoningActive: _effectiveReasoning != null,
-            showReasoning: _reasoningSupported,
-            onReasoningTap: _openReasoningPanel,
-            // F40：有真实 usage 时圆环直接用 promptTokens，否则回退字符估算。
-            usedTokens: _contextUsedTokens,
-            // F41：上限来自解析层（手动配置 > 端点上报 > 模型表 > 32k 兜底）。
-            limitTokens: _contextWindow.tokens,
-            window: _contextWindow,
-            usage: _usageForDisplay,
-          ),
-          // F03 Step2（2026-11-03）：草稿含图片时显示「单张成条 + 敏感信息离设备」提示。
-          if (_hasScreenshotAttachments) _buildScreenshotsHint(cs),
-          ChatInputBar(
-            controller: _input,
-            busy: _busy,
-            // 停止键已在主进行态条上：这里只留 48dp 占位，避免布局跳动。
-            showStopButton: false,
-            attachments: _pendingAttachments,
-            metaOf: _metaOf,
-            attachmentTokens:
-                _pendingAttachments.isEmpty ? null : _pendingAttachmentTokens,
-            // F44：附件预算按解析出的真实上限（此前仍按 32k，1M 端点下 32k 就红）。
-            // B33：附件行不再渲染上下文圆环，`window` 形参已从 ChatInputBar 删除。
-            tokenLimit: _contextWindow.tokens,
-            onRemoveAttachment: _removeAttachment,
-            onAddAttachments: _pickAttachments,
-            onPickScreenshots: _pickScreenshots,
-            onSend: _send,
-            onCancel: _cancel,
-          ),
-          // F36：输入框下方一行灰字免责声明。
-          Padding(
-            padding: const EdgeInsets.only(bottom: 2),
-            child: Text(
-              kAiContentDisclaimer,
-              key: const ValueKey('ai-content-disclaimer'),
-              style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
+          // ux-improvements §7：下方整个操作区与消息区同一阅读宽度。
+          centerConstrained(
+            context,
+            Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                // F21 第②阶段：全页唯一主进行态条——固定在消息流与输入栏之间，
+                // 不随消息滚走；停止键唯一在这里。
+                TurnActivityBar(
+                  phase: _phase,
+                  // B22：显式门控——回合结束后即使 phase 残留也不再显示进行中。
+                  active: _busy,
+                  completedSteps: _completedToolSteps,
+                  onStop: _busy ? _cancel : null,
+                ),
+                // ux-improvements §5.3：待确认提案托盘——胶囊行上方常驻，原地审批。
+                if (_pendingProposals.isNotEmpty)
+                  ProposalTray(
+                    proposals: _pendingProposals,
+                    busy: _proposalBusy,
+                    onApprove: _approveProposal,
+                    onReject: _rejectProposal,
+                  ),
+                // F36 方案A：胶囊行（模型胶囊最左 + 思考强度胶囊 + 右侧上下文圆环）。
+                ReasoningPillRow(
+                  modelLabel: _modelLabel,
+                  onModelTap: _switchModel,
+                  reasoningText: reasoningPillText(_effectiveReasoning),
+                  reasoningActive: _effectiveReasoning != null,
+                  showReasoning: _reasoningSupported,
+                  onReasoningTap: _openReasoningPanel,
+                  // F40：有真实 usage 时圆环直接用 promptTokens，否则回退字符估算。
+                  usedTokens: _contextUsedTokens,
+                  // F41：上限来自解析层（手动配置 > 端点上报 > 模型表 > 32k 兜底）。
+                  limitTokens: _contextWindow.tokens,
+                  window: _contextWindow,
+                  usage: _usageForDisplay,
+                ),
+                // F03 Step2（2026-11-03）：草稿含图片时显示「单张成条 + 敏感信息离设备」提示。
+                if (_hasScreenshotAttachments) _buildScreenshotsHint(cs),
+                ChatInputBar(
+                  controller: _input,
+                  busy: _busy,
+                  // 停止键已在主进行态条上：这里只留 48dp 占位，避免布局跳动。
+                  showStopButton: false,
+                  attachments: _pendingAttachments,
+                  metaOf: _metaOf,
+                  attachmentTokens: _pendingAttachments.isEmpty
+                      ? null
+                      : _pendingAttachmentTokens,
+                  // F44：附件预算按解析出的真实上限（此前仍按 32k，1M 端点下 32k 就红）。
+                  // B33：附件行不再渲染上下文圆环，`window` 形参已从 ChatInputBar 删除。
+                  tokenLimit: _contextWindow.tokens,
+                  onRemoveAttachment: _removeAttachment,
+                  onAddAttachments: _pickAttachments,
+                  onPickScreenshots: _pickScreenshots,
+                  onSend: _send,
+                  onCancel: _cancel,
+                ),
+                // F36：输入框下方一行灰字免责声明。
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 2),
+                  child: Text(
+                    kAiContentDisclaimer,
+                    key: const ValueKey('ai-content-disclaimer'),
+                    style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
+                  ),
+                ),
+              ],
             ),
           ),
         ],
