@@ -13,12 +13,12 @@ import '../../services/assistant/screenshot_convention.dart';
 import '../../services/app_log.dart';
 import '../../services/ai_client.dart';
 import '../../services/assistant/assistant_client.dart';
+import '../../services/assistant/proposal_executor.dart';
 import '../../services/database.dart';
 import '../../services/library_file_service.dart';
 import '../../services/context_window.dart';
 import '../../services/model_capabilities.dart';
 import '../library/files_page.dart' show libraryFileIcon;
-import 'approvals_page.dart';
 import 'model_picker.dart';
 import 'attachment_picker.dart';
 import 'conversation_export.dart';
@@ -29,7 +29,7 @@ import 'widgets/code_block.dart';
 import 'widgets/collapsible_content.dart';
 import 'widgets/input_bar.dart';
 import 'widgets/process_section.dart';
-import 'widgets/proposal_card.dart';
+import 'widgets/proposal_tray.dart';
 import 'widgets/reasoning_pill_row.dart';
 import 'widgets/streaming_blocks.dart';
 import 'widgets/suggestion_chips.dart';
@@ -254,15 +254,41 @@ class ChatPageState extends State<ChatPage> {
   TurnPhase _phase = TurnPhase.starting;
   int _completedToolSteps = 0;
 
-  /// 当前已加载的 pending 提案真实条数（主进行态条的静态文案用）。
-  int get _pendingProposalCount {
-    var count = 0;
-    for (final list in _proposalsByBatch.values) {
-      for (final p in list) {
-        if (p.status == ProposalStatus.pending) count++;
-      }
+  /// 当前对话的全部 pending 提案（ux-improvements §5.3：托盘数据源，
+  /// 按批次插入顺序摊平）。
+  List<ChangeProposal> get _pendingProposals => [
+        for (final list in _proposalsByBatch.values)
+          ...list.where((p) => p.status == ProposalStatus.pending),
+      ];
+
+  /// 托盘审批执行中（防连点，与 approvals_page 同口径）。
+  bool _proposalBusy = false;
+
+  /// 托盘原地审批（F3 §3.1-4：通过 = 中振；拒绝不振）。
+  Future<void> _approveProposal(ChangeProposal p) async {
+    HapticFeedback.mediumImpact();
+    setState(() => _proposalBusy = true);
+    try {
+      final exec = await ProposalExecutor.instance.approve(p.id);
+      if (mounted && !exec.ok) _showSnack(exec.message);
+    } catch (e) {
+      if (mounted) _showSnack('操作失败：$e');
+    } finally {
+      if (mounted) setState(() => _proposalBusy = false);
     }
-    return count;
+    await _reload();
+  }
+
+  Future<void> _rejectProposal(ChangeProposal p) async {
+    setState(() => _proposalBusy = true);
+    try {
+      await ProposalExecutor.instance.reject(p.id);
+    } catch (e) {
+      if (mounted) _showSnack('操作失败：$e');
+    } finally {
+      if (mounted) setState(() => _proposalBusy = false);
+    }
+    await _reload();
   }
 
   @override
@@ -1236,9 +1262,16 @@ class ChatPageState extends State<ChatPage> {
             // B22：显式门控——回合结束后即使 phase 残留也不再显示进行中。
             active: _busy,
             completedSteps: _completedToolSteps,
-            pendingCount: _pendingProposalCount,
             onStop: _busy ? _cancel : null,
           ),
+          // ux-improvements §5.3：待确认提案托盘——胶囊行上方常驻，原地审批。
+          if (_pendingProposals.isNotEmpty)
+            ProposalTray(
+              proposals: _pendingProposals,
+              busy: _proposalBusy,
+              onApprove: _approveProposal,
+              onReject: _rejectProposal,
+            ),
           // F36 方案A：胶囊行（模型胶囊最左 + 思考强度胶囊 + 右侧上下文圆环）。
           ReasoningPillRow(
             modelLabel: _modelLabel,
@@ -1313,14 +1346,36 @@ class ChatPageState extends State<ChatPage> {
   }
 
   Widget _buildMessageList(ColorScheme cs) {
-    return ListView(
+    // ux-improvements §8（2026-12）：ListView → ListView.builder，
+    // 长对话不再一次性铺开全部历史条目的 element/render 树。
+    // 关键 key（'active-streaming-turn' 等）语义不变，与 B34 修复同路径。
+    final items = _buildHistoryItems(cs);
+    final showStreaming = _busy || _segments.isNotEmpty;
+    final showError = _errorText != null;
+    final itemCount =
+        items.length + (showStreaming ? 1 : 0) + (showError ? 1 : 0);
+    return ListView.builder(
       controller: _scroll,
       padding: const EdgeInsets.all(12),
-      children: [
-        ..._buildHistoryItems(cs),
-        if (_busy || _segments.isNotEmpty) _buildStreaming(cs),
-        if (_errorText != null) _buildError(cs),
-      ],
+      itemCount: itemCount,
+      // B34 语义保住：builder 模式下带 key 子树跨 index 移动时，
+      // 框架靠本回调找回新位置，活动流式区保持同一 element（不拆树重建）。
+      findChildIndexCallback: (key) {
+        final idx = items.indexWhere((w) => w.key == key);
+        if (idx >= 0) return idx;
+        if (showStreaming && key == const ValueKey('active-streaming-turn')) {
+          return items.length;
+        }
+        return null;
+      },
+      itemBuilder: (context, i) {
+        if (i < items.length) return items[i];
+        var j = i - items.length;
+        if (showStreaming && j == 0) return _buildStreaming(cs);
+        j--;
+        if (showError && j == 0) return _buildError(cs);
+        return const SizedBox.shrink();
+      },
     );
   }
 
@@ -1728,39 +1783,10 @@ class ChatPageState extends State<ChatPage> {
         ),
       ));
     }
-    // 提案卡片内联：挂在产出它们的 assistant 消息后面。
-    // F32：同批多条提案默认折叠成一行摘要（列表可长达十几条），点开才逐条看。
-    // F32 修正：只把 pending 当「待确认提案」；已应用/已拒绝的批次不再内联成卡片，
-    // 否则会出现「库内 pending=0、界面却写 16 条待确认」的口径错乱。
-    final proposals = (_proposalsByBatch[m.id] ?? const <ChangeProposal>[])
-        .where((p) => p.status == ProposalStatus.pending)
-        .toList();
-    if (proposals.isNotEmpty) {
-      if (proposals.length == 1) {
-        widgets.add(_buildProposalCard(proposals.first));
-      } else {
-        final tools = proposals.map((p) => p.tool).toSet().toList();
-        final label = tools.length == 1 ? tools.first : '${tools.length} 类操作';
-        widgets.add(ProcessSection(
-          summary: '待确认提案 · ${proposals.length} 条（$label）',
-          children: [for (final p in proposals) _buildProposalCard(p)],
-        ));
-      }
-    }
+    // 2026-12 ux-improvements §5.3：待确认提案不再内联在消息流
+    // （会随滚动流走、审批还要跳页），统一收进输入区上方的
+    // ProposalTray 原地审批；F32 内联卡片口径废止。
     return widgets;
-  }
-
-  Widget _buildProposalCard(ChangeProposal p) {
-    return ProposalCard(
-      proposal: p,
-      density: ProposalCardDensity.compact,
-      onGoToApprovals: () async {
-        await Navigator.of(context).push(
-          MaterialPageRoute(builder: (_) => const ApprovalsPage()),
-        );
-        await _reload();
-      },
-    );
   }
 
   /// 流式区：按分段渲染——思考块/工具块（状态 + 可展开收起）、

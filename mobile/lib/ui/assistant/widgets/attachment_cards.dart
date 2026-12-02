@@ -154,13 +154,25 @@ Future<void> showImagePreview(BuildContext context, LibraryFile file) {
 }
 
 bool _isVideo(LibraryFile f) => (f.mimeType ?? '').startsWith('video/');
+
+/// 交给系统应用打开库文件（无可用应用时给可见反馈）。
+Future<void> _openFile(BuildContext context, LibraryFile file) async {
+  final ok = await NotificationBridge.instance
+      .openDeeplink('file://${file.localPath}');
+  if (!ok && context.mounted) {
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(const SnackBar(content: Text('系统没有可打开该文件的应用')));
+  }
+}
 bool _isAudio(LibraryFile f) => (f.mimeType ?? '').startsWith('audio/');
 
-/// 消息附件的堆叠卡片（2026-11-01）：
-/// 多个附件横向堆叠（纸牌感），左右滑动切换；按类型渲染——
-/// 媒体（图片可直接预览/视频/音频）显示预览，文档显示文件块
-/// （类型图标 + 文件名 + 大小）。
-class AttachmentCardStack extends StatefulWidget {
+/// 消息附件的直排展示（2026-12 ux-improvements §6，取代 2026-11-01
+/// 的纸牌堆叠卡）：**图片直接渲染**缩略图（单图大卡、多图方格横排，
+/// 点按全屏可缩放），**非图片一律附件列表行**（类型图标 + 名称 +
+/// 大小，可打开的交给系统应用）——不再左右滑动切换（多附件要逐张
+/// 翻牌才能看全，既不直观也不高效）。
+class AttachmentCardStack extends StatelessWidget {
   final List<ChatAttachment> attachments;
   final AttachmentMeta? Function(ChatAttachment) metaOf;
 
@@ -171,66 +183,135 @@ class AttachmentCardStack extends StatefulWidget {
   });
 
   @override
-  State<AttachmentCardStack> createState() => _AttachmentCardStackState();
+  Widget build(BuildContext context) {
+    final images = <ChatAttachment>[];
+    final files = <ChatAttachment>[];
+    for (final a in attachments) {
+      (isPreviewableImage(metaOf(a)) ? images : files).add(a);
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (images.isNotEmpty)
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final a in images)
+                _ImageThumb(
+                  file: metaOf(a)!.file!,
+                  // 单图给大卡（最大 200×160），多图 96 方格
+                  width: images.length == 1 ? 200 : 96,
+                  height: images.length == 1 ? 160 : 96,
+                ),
+            ],
+          ),
+        if (images.isNotEmpty && files.isNotEmpty) const SizedBox(height: 8),
+        for (final a in files) _FileRow(attachment: a, meta: metaOf(a)),
+      ],
+    );
+  }
 }
 
-class _AttachmentCardStackState extends State<AttachmentCardStack> {
-  late final PageController _ctrl =
-      PageController(viewportFraction: 0.62);
+/// 图片缩略图：圆角裁剪直接渲染，点按全屏预览（可缩放）。
+class _ImageThumb extends StatelessWidget {
+  final LibraryFile file;
+  final double width;
+  final double height;
 
-  @override
-  void dispose() {
-    _ctrl.dispose();
-    super.dispose();
-  }
+  const _ImageThumb({
+    required this.file,
+    required this.width,
+    required this.height,
+  });
 
   @override
   Widget build(BuildContext context) {
-    final items = widget.attachments;
-    if (items.length == 1) {
-      return Align(
-        alignment: Alignment.centerLeft,
-        child: SizedBox(
-          width: 210,
-          height: 132,
-          child: AttachmentCard(
-              attachment: items.first, meta: widget.metaOf(items.first)),
+    final cs = Theme.of(context).colorScheme;
+    return GestureDetector(
+      onTap: () => showImagePreview(context, file),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(8),
+        child: Container(
+          width: width,
+          height: height,
+          color: cs.surfaceContainerHigh,
+          child: Image.file(
+            File(file.localPath),
+            fit: BoxFit.cover,
+            // 缩略图不需要原图全分辨率，限制解码尺寸省内存
+            cacheWidth: (width * 2).round(),
+            cacheHeight: (height * 2).round(),
+            errorBuilder: (_, __, ___) => _IconFallback(
+                icon: Icons.broken_image_outlined, label: file.name),
+          ),
         ),
-      );
-    }
-    // 多附件：PageView 视口比例 < 1，两侧卡片露出边缘（纸牌堆叠感），
-    // 非当前页缩小 + 微旋，左右滑动切换预览/文件信息
-    return SizedBox(
-      height: 132,
-      child: AnimatedBuilder(
-        animation: _ctrl,
-        builder: (context, _) {
-          return PageView.builder(
-            controller: _ctrl,
-            padEnds: false,
-            itemCount: items.length,
-            itemBuilder: (context, i) {
-              var delta = 0.0;
-              if (_ctrl.hasClients && _ctrl.position.haveDimensions) {
-                delta = (_ctrl.page ?? _ctrl.initialPage.toDouble()) - i;
-              }
-              final scale = 1 - 0.08 * delta.abs().clamp(0.0, 1.0);
-              final angle = 0.035 * delta.clamp(-1.0, 1.0);
-              return Transform.rotate(
-                angle: angle,
-                child: Transform.scale(
-                  scale: scale,
-                  child: Padding(
-                    padding: const EdgeInsets.only(right: 8),
-                    child: AttachmentCard(
-                        attachment: items[i],
-                        meta: widget.metaOf(items[i])),
-                  ),
-                ),
-              );
-            },
-          );
-        },
+      ),
+    );
+  }
+}
+
+/// 非图片附件行：类型图标 + 文件名 + 大小（§6 附件列表形态）。
+/// 有库实体的点按交给系统应用打开（此前仅音视频可点，其余无反馈）。
+class _FileRow extends StatelessWidget {
+  final ChatAttachment attachment;
+  final AttachmentMeta? meta;
+
+  const _FileRow({required this.attachment, required this.meta});
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final file = meta?.file;
+    final playable = file != null && (_isVideo(file) || _isAudio(file));
+    final icon = file != null
+        ? (_isVideo(file)
+            ? Icons.play_circle_outline
+            : _isAudio(file)
+                ? Icons.audiotrack_outlined
+                : libraryFileIcon(file))
+        : (meta?.icon ?? Icons.attach_file);
+    final sizeText = file == null
+        ? switch (attachment.type) {
+            ChatAttachmentType.note => '笔记',
+            ChatAttachmentType.message => '消息',
+            // B29：查不到实体时明确告知失效，不能显示成 0/空白。
+            _ => meta?.missing == true ? kMissingAttachmentText : '文件',
+          }
+        : formatAttachmentSize(file.size);
+    return InkWell(
+      onTap: file == null ? null : () => _openFile(context, file),
+      borderRadius: BorderRadius.circular(8),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+        child: Row(
+          children: [
+            Icon(icon,
+                size: 22,
+                color: playable ? cs.primary : cs.onSurfaceVariant),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                // B32：三态（未解析/失效/正常）统一走 attachmentTitleText，
+                // 不要回退成 UUID，也不要各处再写一份判断。
+                attachmentTitleText(meta),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                    fontSize: 13, fontWeight: FontWeight.w600),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Text(
+              sizeText,
+              style: TextStyle(
+                  fontSize: 11,
+                  color: cs.onSurfaceVariant,
+                  fontFeatures: const [FontFeature.tabularFigures()]),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -299,18 +380,6 @@ class _FileBlock extends StatelessWidget {
 
   const _FileBlock({required this.attachment, required this.meta});
 
-  Future<void> _open(BuildContext context) async {
-    final file = meta?.file;
-    if (file == null) return;
-    final ok = await NotificationBridge.instance
-        .openDeeplink('file://${file.localPath}');
-    if (!ok && context.mounted) {
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(const SnackBar(content: Text('系统没有可打开该文件的应用')));
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
@@ -332,7 +401,7 @@ class _FileBlock extends StatelessWidget {
           }
         : formatAttachmentSize(file.size);
     return InkWell(
-      onTap: playable ? () => _open(context) : null,
+      onTap: playable ? () => _openFile(context, file) : null,
       child: Padding(
         padding: const EdgeInsets.all(10),
         child: Column(

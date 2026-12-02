@@ -9,8 +9,10 @@ import "package:msgrepo_mobile/ui/assistant/widgets/turn_activity_bar.dart";
 ///
 /// 钉住：① 阶段文案来自真实 TurnPhase、不伪造计划/总步数；② 次级只报已完成步数；
 /// ③ 进行中只有一个循环动效（ActivityPulseDot），思考块/工具块/正文光标都不画；
-/// ④ 停止键 ≥48dp 且回调生效；⑤ 有 pending 提案时静态「等待你确认 N 条」，无呼吸无停止；
+/// ④ 停止键 ≥48dp 且回调生效；⑤ 闲时（done/error）整条不占位；
 /// ⑥ 输入栏 busy 不再出现第二个停止键（仅留占位）。
+/// 2026-12 ux-improvements §5.3：闲时「等待你确认 N 条」移交 ProposalTray
+/// （见 proposal_tray_test），本条只管忙时进行态。
 void main() {
   group("activityPrimaryText（真实阶段文案）", () {
     test("四个进行中阶段 + done/error", () {
@@ -52,10 +54,6 @@ void main() {
       expect(activitySecondaryText(37), "已完成 37 步");
     });
 
-    test("待确认文案带真实计数", () {
-      expect(activityPendingText(1), "等待你确认 1 条提案");
-      expect(activityPendingText(4), "等待你确认 4 条提案");
-    });
   });
 
   group("TurnActivityBar（唯一主进行态）", () {
@@ -84,18 +82,8 @@ void main() {
       await tester.pump(const Duration(milliseconds: 900));
     });
 
-    testWidgets("有 pending 且不在生成：静态文案，无呼吸无停止", (tester) async {
-      await tester.pumpWidget(wrap(TurnActivityBar(
-        phase: TurnPhase.done,
-        pendingCount: 3,
-        onStop: () {},
-      )));
-      expect(find.text("等待你确认 3 条提案"), findsOneWidget);
-      expect(find.byType(ActivityPulseDot), findsNothing);
-      expect(find.text("停止"), findsNothing);
-    });
-
-    testWidgets("无 pending 且已完成：整条不占位", (tester) async {
+    testWidgets("回合结束（done）：整条不占位（待确认由 ProposalTray 承载）",
+        (tester) async {
       await tester.pumpWidget(wrap(const TurnActivityBar(phase: TurnPhase.done)));
       expect(find.byKey(const ValueKey("turn-activity-bar")), findsNothing);
     });

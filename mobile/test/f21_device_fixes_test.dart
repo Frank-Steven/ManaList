@@ -28,17 +28,16 @@ void main() {
       expect(find.byType(ActivityPulseDot), findsNothing);
     });
 
-    testWidgets("active:false 但有 pending → 静态待确认文案（无呼吸无停止）",
-        (tester) async {
+    // 2026-12 ux-improvements §5.3：闲时待确认文案移交 ProposalTray，
+    // 本条的 B22 口径只剩「active:false → 不显示进行中」。
+    testWidgets("active:false（即使有残留阶段）→ 整条不占位", (tester) async {
       await tester.pumpWidget(wrap(const TurnActivityBar(
         phase: TurnPhase.generating,
         active: false,
-        pendingCount: 2,
         onStop: null,
       )));
-      expect(find.text("等待你确认 2 条提案"), findsOneWidget);
+      expect(find.byKey(const ValueKey("turn-activity-bar")), findsNothing);
       expect(find.byType(ActivityPulseDot), findsNothing);
-      expect(find.byKey(const ValueKey("turn-activity-stop")), findsNothing);
     });
 
     testWidgets("active:true 时正常进入进行中态", (tester) async {

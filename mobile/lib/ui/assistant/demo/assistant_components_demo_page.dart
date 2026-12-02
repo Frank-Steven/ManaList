@@ -61,7 +61,6 @@ class _DemoState extends State<AssistantComponentsDemoPage> {
                 phase: p,
                 active: p != TurnPhase.done && p != TurnPhase.error,
                 completedSteps: _completedSteps,
-                pendingCount: p == TurnPhase.done ? 2 : 0,
                 onStop: () {},
               ),
           ]),
