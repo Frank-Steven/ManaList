@@ -233,16 +233,31 @@ class AssistantService {
   // ---- 对话管理 ----
 
   Future<Conversation> createConversation({String? modelConfigId}) async {
+    final conv = newConversationDraft(modelConfigId: modelConfigId);
+    await AppDatabase.instance.insertConversation(conv);
+    return conv;
+  }
+
+  /// 内存态新对话（2026-12 ux-improvements §5.2）：**不落库**——
+  /// 「新对话点了又退」不再在列表里留下空对话。首次产生内容
+  /// （发消息 / 加草稿附件）时由 [ensureConversationPersisted] 落库。
+  Conversation newConversationDraft({String? modelConfigId}) {
     final now = DateTime.now().millisecondsSinceEpoch;
-    final conv = Conversation(
+    return Conversation(
       id: _uuid.v4(),
       title: '新对话',
       modelConfigId: modelConfigId,
       createdAt: now,
       updatedAt: now,
     );
-    await AppDatabase.instance.insertConversation(conv);
-    return conv;
+  }
+
+  /// 确保对话行存在（幂等）：草稿对话第一次产生内容时调用。
+  Future<void> ensureConversationPersisted(Conversation conv) async {
+    final db = AppDatabase.instance;
+    if (await db.getConversationById(conv.id) == null) {
+      await db.insertConversation(conv);
+    }
   }
 
   // ---- 附件展开（design-v3 §3.6：请求前展开为上下文块） ----
@@ -581,6 +596,8 @@ class AssistantService {
 
     late final ChatMessage assistantMsg;
     if (!resumed) {
+      // ux-improvements §5.2：内存态草稿对话在首个回合落库（消息写入前）。
+      await ensureConversationPersisted(conversation);
       final userMsg = ChatMessage(
         id: _uuid.v4(),
         conversationId: conversation.id,

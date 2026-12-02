@@ -93,14 +93,31 @@ class ChatPage extends StatefulWidget {
   /// 首帧后滚动到该消息并高亮。
   final String? initialScrollToMessageId;
 
-  const ChatPage(
-      {super.key, required this.conversation, this.initialScrollToMessageId});
+  /// 2026-12 ux-improvements §5.1：助理主页把对话列表做成 Drawer 挂在
+  /// 本页 Scaffold 上（AppBar 自动出汉堡菜单）；独立 push 使用时为 null。
+  final Widget? drawer;
+
+  /// Drawer 开关回调（容器用来在打开时刷新列表）。
+  final void Function(bool isOpen)? onDrawerChanged;
+
+  /// 删除当前对话后的处理（§5.1 主页模式：容器切到新建草稿；
+  /// null = 旧行为 pop 路由）。
+  final VoidCallback? onDeleted;
+
+  const ChatPage({
+    super.key,
+    required this.conversation,
+    this.initialScrollToMessageId,
+    this.drawer,
+    this.onDrawerChanged,
+    this.onDeleted,
+  });
 
   @override
-  State<ChatPage> createState() => _ChatPageState();
+  State<ChatPage> createState() => ChatPageState();
 }
 
-class _ChatPageState extends State<ChatPage> {
+class ChatPageState extends State<ChatPage> {
   final _input = TextEditingController();
   final _scroll = ScrollController();
 
@@ -271,6 +288,9 @@ class _ChatPageState extends State<ChatPage> {
     _scroll.dispose();
     super.dispose();
   }
+
+  /// 供容器（助理主页 / HomeShell 切页）刷新：消息、草稿附件、提案全量重拉。
+  Future<void> reload() => _reload();
 
   Future<void> _reload() async {
     final db = AppDatabase.instance;
@@ -516,6 +536,11 @@ class _ChatPageState extends State<ChatPage> {
       {bool persist = true}) async {
     setState(() => _pendingAttachments = next);
     if (persist) {
+      // ux-improvements §5.2：草稿对话加附件 = 「已有内容」→ 落库后才能写草稿列。
+      if (next.isNotEmpty) {
+        await AssistantService.instance
+            .ensureConversationPersisted(_conversation);
+      }
       await AppDatabase.instance
           .setConversationDraftAttachments(_conversation.id, next);
     }
@@ -726,7 +751,13 @@ class _ChatPageState extends State<ChatPage> {
     );
     if (confirm != true || !mounted) return;
     await AppDatabase.instance.deleteConversation(_conversation.id);
-    if (mounted) Navigator.of(context).pop();
+    if (!mounted) return;
+    // §5.1 主页模式没有可 pop 的路由：由容器切换到新建草稿。
+    if (widget.onDeleted != null) {
+      widget.onDeleted!();
+    } else {
+      Navigator.of(context).pop();
+    }
   }
 
   // ---- 回合订阅（pump 在服务侧，本页只渲染事件） ----
@@ -1177,6 +1208,10 @@ class _ChatPageState extends State<ChatPage> {
     final cs = Theme.of(context).colorScheme;
     final empty = _messages.isEmpty && !_busy;
     return Scaffold(
+      // ux-improvements §5.1：主页模式下挂对话列表 Drawer，
+      // ChatAppBar（内部 AppBar）自动显示汉堡入口。
+      drawer: widget.drawer,
+      onDrawerChanged: widget.onDrawerChanged,
       appBar: ChatAppBar(
         title: _conversation.title,
         onRename: _rename,

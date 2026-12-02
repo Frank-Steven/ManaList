@@ -10,7 +10,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'services/app_ui_state.dart';
 import 'services/notification_bridge.dart';
 import 'services/reminder_service.dart';
-import 'ui/assistant/conversations_page.dart';
+import 'ui/assistant/assistant_home_page.dart';
 import 'ui/assistant/widgets/assistant_logo.dart';
 import 'ui/library/library_page.dart';
 import 'ui/settings_page.dart';
@@ -255,6 +255,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         AppUiState.instance.tabIndex.clamp(0, AppUiState.tabCount - 1);
     if (next == _index) return; // 本地切换已同步过，避免重复 setState/重复 reload
     setState(() {
+      _previousIndex = _index;
       _index = next;
       _builtTabs.add(next); // O10 懒构建：外部切页也要真正创建该页
     });
@@ -273,10 +274,14 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
 
   int _index = 0;
 
+  /// 上一次所在 tab（ux-improvements §4：切页滑入方向 = 目标页相对当前页的
+  /// 左右位置——往右切新页从右侧滑入，往左切从左侧滑入）。
+  int _previousIndex = 0;
+
   // IndexedStack 保活页面不会随切页重跑 initState，切入时用 GlobalKey 主动刷新
   final _libraryKey = GlobalKey<LibraryPageState>();
   final _tasksKey = GlobalKey<TasksPageState>();
-  final _assistantKey = GlobalKey<ConversationsPageState>();
+  final _assistantKey = GlobalKey<AssistantHomePageState>();
 
   // 设置页 State 为私有，无法 GlobalKey 调 reload；每次切入换 key 重建，
   // 让 initState 的 _load 重跑（权限/过滤配置等保持新鲜）。
@@ -292,7 +297,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     return switch (i) {
       AppUiState.libraryTabIndex => LibraryPage(key: _libraryKey),
       AppUiState.tasksTabIndex => TasksPage(key: _tasksKey),
-      AppUiState.assistantTabIndex => ConversationsPage(key: _assistantKey),
+      AppUiState.assistantTabIndex => AssistantHomePage(key: _assistantKey),
       _ => SettingsPage(key: _settingsKey),
     };
   }
@@ -310,7 +315,11 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                   fit: StackFit.expand,
                   children: [
                     for (var i = 0; i < AppUiState.tabCount; i++)
-                      _TabVisibility(visible: i == _index, child: _pageAt(i)),
+                      _TabVisibility(
+                        visible: i == _index,
+                        direction: (_index - _previousIndex).sign,
+                        child: _pageAt(i),
+                      ),
                   ],
                 ),
             ),
@@ -348,6 +357,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       selectedIndex: _index,
       onDestinationSelected: (i) {
         setState(() {
+          _previousIndex = _index;
           _index = i;
           _builtTabs.add(i); // 首次访问时才真正创建该页
         });
@@ -379,13 +389,24 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   }
 }
 
-/// 主 Tab 切换过渡（2026-11-01）：切入页淡入 + 轻微右→左滑入，
+/// 主 Tab 切换过渡（2026-11-01）：切入页淡入 + 轻微滑入，
 /// 切出页同步淡出（交叉淡化）；所有已构建页面常驻（与 IndexedStack
 /// 同等的保活语义），隐藏页移出绘制/命中/语义。
+///
+/// 2026-12 ux-improvements §4：滑入方向跟随目标页的相对位置——
+/// [direction] = 目标 index − 来源 index 的符号（+1 往右切：切入页从
+/// 右侧 +12 滑入、切出页向左侧 -12 滑出；-1 反之；0 = 首次构建不动）。
 class _TabVisibility extends StatefulWidget {
-  const _TabVisibility({required this.visible, required this.child});
+  const _TabVisibility({
+    required this.visible,
+    required this.direction,
+    required this.child,
+  });
 
   final bool visible;
+
+  /// 全局本次切换的方向（+1/-1/0），切入页与切出页取相反号。
+  final int direction;
   final Widget child;
 
   @override
@@ -427,6 +448,8 @@ class _TabVisibilityState extends State<_TabVisibility>
       child: widget.child,
       builder: (context, child) {
         final v = Curves.easeOut.transform(_ctrl.value);
+        // 切入页顺方向滑入（如往右切从 +12 来），切出页逆方向滑出（向 -12 去）。
+        final sign = widget.visible ? widget.direction : -widget.direction;
         return Visibility(
           visible: v > 0,
           maintainState: true,
@@ -439,7 +462,7 @@ class _TabVisibilityState extends State<_TabVisibility>
             child: Opacity(
               opacity: v,
               child: Transform.translate(
-                offset: Offset((1 - v) * 12, 0),
+                offset: Offset((1 - v) * 12 * sign, 0),
                 child: child,
               ),
             ),

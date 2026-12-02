@@ -410,7 +410,9 @@ void main() {
     mock.gates[0].complete();
     await settle(tester, rounds: 4);
     mock.gates[1].complete(); // done
-    await settle(tester);
+    // rounds 8 → 16（2026-12）：§5.2 给回合启动加了一次 ensureConversationPersisted
+    // DB 往返，done 尾部「_reload 完成后清段落」链整体后移一拍，8 轮余量不够。
+    await settle(tester, rounds: 16);
     expect(tester.takeException(), isNull,
         reason: 'done 后的历史渲染不得出现 builder.dart:267 / sliver276');
 
