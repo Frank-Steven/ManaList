@@ -739,7 +739,11 @@ class TaskScheduleViewState extends State<TaskScheduleView>
       0 => DateTime(_anchor.year + delta * 20, _anchor.month),
       1 => DateTime(_anchor.year + delta, _anchor.month),
       2 => DateTime(_anchor.year, _anchor.month + delta),
-      _ => DateTime(_anchor.year, _anchor.month, _anchor.day + delta),
+      // B35：日切期只改日期，**继承当前可视中心的本地时分**（不再构造目标日 00:00）。
+      // 否则 ±1 天会把视口中心甩到午夜，与首帧/「现在」的居中语义不一致。
+      _ => DateTime(_anchor.year, _anchor.month, _anchor.day + delta,
+          _anchor.hour, _anchor.minute, _anchor.second, _anchor.millisecond,
+          _anchor.microsecond),
     };
     setState(() => _anchor = target);
     _scrollCurrentTo(target, animated: true);

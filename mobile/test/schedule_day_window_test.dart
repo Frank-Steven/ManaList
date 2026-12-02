@@ -72,8 +72,7 @@ void main() {
   // 尺度 / 相交回归（V0 已证明 R6 尺度 = timed，本组用于防回归）
   // -------------------------------------------------------------------------
   group('① B14 现场数据：尺度与相交判定（回归）', () {
-    test('同日 20:00–23:00 的 range 任务派生 timed，且与 22:30–01:30 相交 30 分钟',
-        () {
+    test('同日 20:00–23:00 的 range 任务派生 timed，且与 22:30–01:30 相交 30 分钟', () {
       final r6 = _r6();
 
       // V0 真机已确认 kind=range、同日 → 尺度必为 timed
@@ -139,7 +138,8 @@ void main() {
         startAt: _ms(2026, 10, 21, 20),
         endAt: _ms(2026, 10, 24, 20),
       );
-      expect(deriveTaskScale(span.startAt, span.endAt, kind: span.kind), 'daily');
+      expect(
+          deriveTaskScale(span.startAt, span.endAt, kind: span.kind), 'daily');
       expect(scalesForView('day').contains('daily'), isFalse,
           reason: '即 _filterByScales 会把它整条滤掉');
       // 对照：相交判定对它仍为真 → 「相交却消失」不能由相交算法解释
@@ -194,8 +194,7 @@ void main() {
   // 渲染 / 窗口上报（V0 排除尺度后，这几条是定位主战场）
   // -------------------------------------------------------------------------
   group('⑤-a DayView 渲染与窗口上报', () {
-    testWidgets('锚到非当天午夜 → 上报 22:30–01:30；R6 只有 30 分钟在视口内仍可命中',
-        (tester) async {
+    testWidgets('锚到非当天午夜 → 上报 22:30–01:30；R6 只有 30 分钟在视口内仍可命中', (tester) async {
       final key = GlobalKey<DayViewState>();
       int? reportedStart;
       int? reportedEnd;
@@ -254,8 +253,7 @@ void main() {
       await tester.tapAt(origin + const Offset(30, 161));
       await tester.pump();
 
-      expect(selected?.id, 'R6',
-          reason: '部分相交任务仍在布局中且可命中 ⇒ 日视图布局/绘制没有丢弃它');
+      expect(selected?.id, 'R6', reason: '部分相交任务仍在布局中且可命中 ⇒ 日视图布局/绘制没有丢弃它');
     });
 
     testWidgets('把窗口滚到 R6 全可见处 → 仍可命中（隔离渲染层）', (tester) async {
@@ -347,8 +345,7 @@ void main() {
   });
 
   group('⑤-c 【B14 回归】底部面板窗口与任务集（保持 22:30–01:30 + R6 + 计数 2）', () {
-    testWidgets('日视图窗口被滚到 22:30–01:30 时，底部面板应显示该窗口并含 R6',
-        (tester) async {
+    testWidgets('日视图窗口被滚到 22:30–01:30 时，底部面板应显示该窗口并含 R6', (tester) async {
       await tester.runAsync(() async {
         final db = await databaseFactoryFfi.openDatabase(inMemoryDatabasePath);
         await createBaseTables(db);
@@ -419,6 +416,129 @@ void main() {
         appDb.debugDetachDatabase();
         await db.close();
       });
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // B35：日切期继承当前可视中心时分 + 居中公式统一（task-126）
+  // -------------------------------------------------------------------------
+  group('⑥ B35 日切期与居中', () {
+    /// 底部面板范围文案（日粒度 = 「HH:mm – HH:mm」）——可视窗口的公开可观测面。
+    List<String> texts(WidgetTester tester) => tester
+        .widgetList<Text>(find.byType(Text))
+        .map((w) => w.data ?? '')
+        .where((x) => x.isNotEmpty)
+        .toList();
+
+    String rangeLabel(WidgetTester tester) => texts(tester).firstWhere(
+          (x) => RegExp(r'\d{2}:\d{2}\s*[–—-]\s*\d{2}:\d{2}').hasMatch(x),
+          orElse: () => '',
+        );
+
+    testWidgets('日切期前后：可视窗口的 HH:mm 完全相同（只换日期，不甩到午夜）', (tester) async {
+      await tester.runAsync(() async {
+        final db = await databaseFactoryFfi.openDatabase(inMemoryDatabasePath);
+        await createBaseTables(db);
+        appDb.debugAttachDatabase(db);
+
+        await tester.pumpWidget(const MaterialApp(
+          home: Scaffold(body: TaskScheduleView(granularity: 3)),
+        ));
+        await settle(tester);
+
+        final before = rangeLabel(tester);
+        expect(before, isNotEmpty, reason: '底部范围文案应可用（日粒度 HH:mm – HH:mm）');
+
+        await tester.tap(find.byIcon(Icons.chevron_right).first);
+        await settle(tester, 12);
+        expect(rangeLabel(tester), before,
+            reason: 'B35：日切期保留当前中心时分 → 窗口 HH:mm 不应变化');
+
+        await tester.tap(find.byIcon(Icons.chevron_left).first);
+        await settle(tester, 12);
+        await tester.tap(find.byIcon(Icons.chevron_left).first);
+        await settle(tester, 12);
+        expect(rangeLabel(tester), before, reason: '前后切日都只改日期，不改中心时分');
+
+        appDb.debugDetachDatabase();
+        await db.close();
+      });
+    });
+
+    testWidgets(
+        'DayView 首帧=现在；scrollTo 跨午夜 start<center<end；scrollToTask 以任务中点为中心',
+        (tester) async {
+      final key = GlobalKey<DayViewState>();
+      int? centerMs;
+      int? startMs;
+      int? endMs;
+      final task = _task(
+        'MIDDAY',
+        startAt: _ms(2026, 10, 22, 0, 10),
+        endAt: _ms(2026, 10, 22, 0, 40),
+      );
+
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: SizedBox(
+            width: 400,
+            height: 600,
+            child: DayView(
+              key: key,
+              tasks: [task],
+              selectedTaskId: null,
+              onTaskSelected: (_) {},
+              onTaskMoved: (_, __, ___) {},
+              onBlankLongPress: (_) {},
+              onVisibleWindowChanged: (s, e) {
+                startMs = s;
+                endMs = e;
+              },
+              onCenterChanged: (c) => centerMs = c.millisecondsSinceEpoch,
+            ),
+          ),
+        ),
+      ));
+      await tester.pump();
+
+      expect(centerMs, isNotNull, reason: '首帧应上报中心');
+      expect((centerMs! - DateTime.now().millisecondsSinceEpoch).abs(),
+          lessThanOrEqualTo(60000),
+          reason: '首帧以 now 居中（与 scrollToNow 同一公式）');
+
+      key.currentState!.scrollTo(DateTime(2026, 10, 22, 0, 0));
+      await tester.pump();
+      expect(startMs, isNotNull);
+      expect(startMs! < centerMs!, isTrue, reason: '左缘 < 中心');
+      expect(centerMs! < endMs!, isTrue, reason: '中心 < 右缘');
+      expect(DateTime.fromMillisecondsSinceEpoch(startMs!).day, 21,
+          reason: '跨午夜：左缘在前一日');
+      expect(DateTime.fromMillisecondsSinceEpoch(endMs!).day, 22);
+
+      key.currentState!.scrollToTask(task);
+      await tester.pump();
+      final expectedMid = DateTime(2026, 10, 22, 0, 25).millisecondsSinceEpoch;
+      expect((centerMs! - expectedMid).abs(), lessThanOrEqualTo(60000),
+          reason: '任务跳转仍以任务中点为中心（独立语义）');
+    });
+
+    test('纯计算：日切期目标继承 anchor 时分秒毫秒（与生产 _shiftPeriod 同口径）', () {
+      final anchor = DateTime(2026, 12, 2, 23, 41, 7, 250, 500);
+      final next = DateTime(
+          anchor.year,
+          anchor.month,
+          anchor.day + 1,
+          anchor.hour,
+          anchor.minute,
+          anchor.second,
+          anchor.millisecond,
+          anchor.microsecond);
+      expect(next.difference(anchor), const Duration(days: 1),
+          reason: '日切期前后中心应恰好差 1 个本地日');
+      expect(next.hour, 23);
+      expect(next.minute, 41);
+      expect(next.second, 7);
+      expect(next.millisecond, 250);
     });
   });
 }

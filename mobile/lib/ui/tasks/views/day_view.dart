@@ -203,6 +203,13 @@ class DayViewState extends State<DayView>
     if (mounted) setState(() {});
   }
 
+  /// B35：把「目标中心分钟」换算成居中的 scrollMin（**唯一实现**）。
+  ///
+  /// 首帧 / 「现在」/ 期移（scrollTo）/ 任务跳转（scrollToTask）都走这里，
+  /// 保证四者用同一公式；(centerMin - 半屏) 再 clamp 到时间轴边界。
+  double _centeredScrollMin(double centerMin, double ppm) =>
+      (centerMin - _viewW / (2 * ppm)).clamp(0.0, _maxMin);
+
   // ---- 供父级调用的定位方法 ----
 
   /// 滚动到当前时刻并居中，短暂脉冲高亮（设计 §13-10）。
@@ -211,7 +218,7 @@ class DayViewState extends State<DayView>
   void scrollToNow({bool animated = false}) {
     _cancelFling();
     final ppm = _ppm ?? (_viewW > 0 ? _viewW / 1440 : 1.0);
-    final target = (_nowMin - _viewW / (2 * ppm)).clamp(0.0, _maxMin);
+    final target = _centeredScrollMin(_nowMin, ppm);
     if (animated) {
       setState(() {
         _contentY = 0; // 定位语义：回到第一行
@@ -239,7 +246,7 @@ class DayViewState extends State<DayView>
     _cancelFling();
     final ppm = _ppm ?? 1.0;
     final min = (anchor.millisecondsSinceEpoch - _epochMs) / 60000.0;
-    final target = (min - _viewW / (2 * ppm)).clamp(0.0, _maxMin);
+    final target = _centeredScrollMin(min, ppm);
     if (animated) {
       setState(() {
         _contentY = 0; // 期移后回到第一行
@@ -265,7 +272,7 @@ class DayViewState extends State<DayView>
     final mid = (s - _epochMs) / 60000.0 +
         (t.endAt == null ? 0 : (t.endAt! - s) / 120000.0);
     setState(() {
-      _scrollMin = (mid - _viewW / (2 * ppm)).clamp(0.0, _maxMin);
+      _scrollMin = _centeredScrollMin(mid, ppm);
       _contentY = 0; // 跳转后回到第一行（行位置随缩放变化，不做纵向精确定位）
       _positioned = true;
     });
@@ -467,9 +474,8 @@ class DayViewState extends State<DayView>
         _ppm = (_ppm ?? constraints.maxWidth / 180).clamp(minPpm, _maxPpm);
         final ppm = _ppm!;
         if (!_positioned) {
-          // 首帧：当前时刻居中
-          _scrollMin = (_nowMin - constraints.maxWidth / (2 * ppm))
-              .clamp(0.0, _maxMin);
+          // 首帧：当前时刻居中（与 scrollToNow/scrollTo/scrollToTask 同一公式）
+          _scrollMin = _centeredScrollMin(_nowMin, ppm);
           _positioned = true;
           WidgetsBinding.instance.addPostFrameCallback((_) => _reportWindow());
         }

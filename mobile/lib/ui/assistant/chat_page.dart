@@ -128,6 +128,13 @@ class _ChatPageState extends State<ChatPage> {
   /// 历史工具消息的展开状态（messageId 集合）。
   final Set<String> _expandedToolMsgIds = {};
 
+  /// F33：历史内层「思考」的**显式展开覆盖**（按 thinkKey）。
+  ///
+  /// 语义：键不存在 = 默认展开（外层「过程」第一次展开即可见正文）；
+  /// 用户点过一次即写入显式 bool，之后外层收起再展开保留该选择。
+  /// 与工具块的 [_expandedToolMsgIds]（默认折叠）分开，互不干扰。
+  final Map<String, bool> _thinkingExpandedOverrides = {};
+
   /// 附件展示元数据缓存：'type:id' → 标题/图标/文件实体。
   final Map<String, AttachmentMeta> _attachmentMeta = {};
 
@@ -1368,7 +1375,8 @@ class _ChatPageState extends State<ChatPage> {
             startedAt: thinkStart)
           ..text = thinking
           ..active = false
-          ..expanded = _expandedToolMsgIds.contains(thinkKey)
+          // F33：默认展开（见 _thinkingExpandedOverrides 注释）
+          ..expanded = _thinkingExpandedOverrides[thinkKey] ?? true
           ..endedAt = thinkStart.add(
               Duration(milliseconds: thinkMsg.thinkingMs ?? 0)));
     return [
@@ -1379,9 +1387,9 @@ class _ChatPageState extends State<ChatPage> {
           if (thinkSeg != null && thinkKey != null)
             ThinkingBlock(
               segment: thinkSeg,
-              // 展开状态存进 _expandedToolMsgIds：否则每次重建都会新建 segment，
-              // 点了立刻回到折叠态（真机「思考点不开」的根因）。
-              onToggle: () => _toggleToolExpanded(thinkKey),
+              // F33：状态存进独立的 _thinkingExpandedOverrides（默认展开），
+              // 每次重建都读回显式选择；不要与工具块的默认折叠集合混用。
+              onToggle: () => _toggleThinkingExpanded(thinkKey),
             ),
           for (final m in tools)
             ToolCallBlock(
@@ -1598,6 +1606,14 @@ class _ChatPageState extends State<ChatPage> {
       if (!_expandedToolMsgIds.remove(id)) {
         _expandedToolMsgIds.add(id);
       }
+    });
+  }
+
+  /// F33：内层「思考」的展开/收起（只改该 thinkKey 的显式覆盖）。
+  void _toggleThinkingExpanded(String thinkKey) {
+    setState(() {
+      final current = _thinkingExpandedOverrides[thinkKey] ?? true;
+      _thinkingExpandedOverrides[thinkKey] = !current;
     });
   }
 
