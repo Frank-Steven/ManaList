@@ -8,12 +8,15 @@ import 'package:flutter/material.dart';
 ///   中间段保持直角；
 /// - [equalWidth] = true 时固定总宽均分；false 时每段固定 [itemWidth]、
 ///   横向可滚动，选中段自动滚动到可见（与 PageView 联动用）；
-/// - [dots] 可选优先级色点（编辑器优先级）；[badges] 可选计数徽标
-///   （仅数字，0 不显示，待办页签用）。
+/// - [dots] 可选优先级色点（编辑器优先级）；[icons] 可选段前图标
+///   （编辑器提醒档位）；[badges] 可选计数徽标（仅数字，0 不显示，待办页签用）。
 class SegmentedSelector<T> extends StatelessWidget {
   final List<T> values;
   final List<String> labels;
   final List<Color?> dots;
+
+  /// 各段前置小图标；长度不足或对应项为 null 时不显示。
+  final List<IconData?> icons;
 
   /// 各段计数徽标；null 或对应项 <= 0 时不显示。
   final List<int>? badges;
@@ -29,6 +32,7 @@ class SegmentedSelector<T> extends StatelessWidget {
     required this.values,
     required this.labels,
     this.dots = const [],
+    this.icons = const [],
     this.badges,
     required this.selected,
     required this.onChanged,
@@ -112,6 +116,16 @@ class SegmentedSelector<T> extends StatelessWidget {
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
+            if (i < icons.length && icons[i] != null) ...[
+              Icon(
+                icons[i],
+                size: 15,
+                color: isSelected
+                    ? scheme.onSecondaryContainer
+                    : scheme.onSurfaceVariant,
+              ),
+              const SizedBox(width: 4),
+            ],
             if (i < dots.length && dots[i] != null) ...[
               Container(
                 width: 8,

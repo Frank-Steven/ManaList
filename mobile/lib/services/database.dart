@@ -269,8 +269,8 @@ class AppDatabase {
   /// 列表默认上限（P3-8）：超出时调用方应提示「仅显示前 N 条」而不是静默截断。
   static const defaultMessageLimit = 500;
 
-  /// 库结构版本（A6/R03：v16 增回合检查点表）。测试可直接断言它被升到 16。
-  static const dbVersion = 18;
+  /// 库结构版本（2026-12：v19 增 tasks.remind_kind 定时提醒档位）。
+  static const dbVersion = 19;
 
   /// B46：撤销备份 TTL（与 UndoService 的 10 秒撤销窗口一致）。
   static const undoBackupTtl = Duration(seconds: 10);
@@ -496,6 +496,12 @@ class AppDatabase {
       // v18（2026-12）：父子任务（parent_id）→ 依赖任务（task_dependencies DAG）。
       await migrateToV18(db);
     }
+    if (oldVersion < 19) {
+      // v19（2026-12 用户定稿）：tasks.remind_kind —— 定时提醒档位
+      // （notification 普通通知 / sticky 常驻通知 / alarm 闹钟）。
+      // 存量任务默认 notification = 既有行为（到 startAt 一条普通通知）。
+      await migrateToV19(db);
+    }
   }
 
   /// 拆分系统折叠通知留下的存量消息：body 形如 "[5条]周辰羽: 。"、
@@ -629,6 +635,7 @@ class AppDatabase {
         is_annual INTEGER NOT NULL DEFAULT 0,
         source_message_id TEXT,
         status TEXT NOT NULL DEFAULT 'active',
+        remind_kind TEXT NOT NULL DEFAULT 'notification',
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL,
         parent_id TEXT
@@ -1412,6 +1419,9 @@ class AppDatabase {
       if (old.endAt != task.endAt) changed['endAt'] = task.endAt;
       if (old.priority != task.priority) changed['priority'] = task.priority;
       if (old.status != task.status) changed['status'] = task.status;
+      if (old.remindKind != task.remindKind) {
+        changed['remindKind'] = task.remindKind;
+      }
       if (old.parentId != task.parentId) changed['parentId'] = task.parentId;
       for (final e in changed.entries) {
         await recordOp(

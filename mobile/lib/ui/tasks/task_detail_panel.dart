@@ -318,6 +318,25 @@ class _TaskDetailPanelState extends State<TaskDetailPanel> {
           Row(
             children: [
               _scaleChip(context),
+              // 提醒档位（2026-12 用户定稿）：仅会触发提醒的任务显示
+              if (t.status == TaskStatus.active &&
+                  t.startAt != null &&
+                  t.startAt! > DateTime.now().millisecondsSinceEpoch) ...[
+                const SizedBox(width: 6),
+                Icon(
+                  switch (t.remindKind) {
+                    TaskRemindKind.sticky => Icons.push_pin_outlined,
+                    TaskRemindKind.alarm => Icons.alarm,
+                    _ => Icons.notifications_outlined,
+                  },
+                  size: 13,
+                  color: scheme.onSurfaceVariant,
+                ),
+                const SizedBox(width: 2),
+                Text(TaskRemindKind.label(t.remindKind),
+                    style: TextStyle(
+                        fontSize: 10, color: scheme.onSurfaceVariant)),
+              ],
               const SizedBox(width: 10),
               Flexible(
                 child: Text(

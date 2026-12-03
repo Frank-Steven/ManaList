@@ -348,6 +348,17 @@ Future<void> migrateToV18(DatabaseExecutor db) async {
   await db.execute(
       'UPDATE tasks SET parent_id = NULL WHERE parent_id IS NOT NULL');
 }
+/// v19（2026-12 用户定稿）：tasks.remind_kind —— 定时提醒档位
+/// （notification 普通通知 / sticky 常驻通知 / alarm 闹钟）。
+/// 存量任务默认 notification = 既有行为（到 startAt 一条普通通知）。幂等。
+Future<void> migrateToV19(DatabaseExecutor db) async {
+  final cols = await db.rawQuery('PRAGMA table_info(tasks)');
+  if (!cols.any((c) => c['name'] == 'remind_kind')) {
+    await db.execute(
+        "ALTER TABLE tasks ADD COLUMN remind_kind TEXT NOT NULL DEFAULT 'notification'");
+  }
+}
+
 /// op_log 建表（crdt.md §2.2/§7，DB v12）。onCreate 与 v12 迁移共用。
 Future<void> createOpLogTable(DatabaseExecutor db) async {
   await db.execute('''

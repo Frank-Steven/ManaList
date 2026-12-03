@@ -132,6 +132,18 @@ class TaskTile extends StatelessWidget {
     );
   }
 
+  /// 提醒档位图标；任务不会触发提醒（非 active / 无开始时间 / 时间已过）时为 null。
+  IconData? get _remindIcon {
+    if (task.status != TaskStatus.active) return null;
+    final s = task.startAt;
+    if (s == null || s <= DateTime.now().millisecondsSinceEpoch) return null;
+    return switch (task.remindKind) {
+      TaskRemindKind.sticky => Icons.push_pin_outlined,
+      TaskRemindKind.alarm => Icons.alarm,
+      _ => Icons.notifications_outlined,
+    };
+  }
+
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
@@ -229,12 +241,27 @@ class TaskTile extends StatelessWidget {
                         ],
                       ],
                     ),
-                    Text(
-                      taskTimeSummary(task),
-                      style: Theme.of(context)
-                          .textTheme
-                          .bodySmall
-                          ?.copyWith(color: scheme.onSurfaceVariant),
+                    Row(
+                      children: [
+                        // 提醒档位小图标（2026-12 用户定稿）：仅 active 且
+                        // 开始时间在未来时显示，区分 通知/常驻/闹钟。
+                        if (_remindIcon != null) ...[
+                          Icon(_remindIcon,
+                              size: 13, color: scheme.onSurfaceVariant),
+                          const SizedBox(width: 3),
+                        ],
+                        Flexible(
+                          child: Text(
+                            taskTimeSummary(task),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: Theme.of(context)
+                                .textTheme
+                                .bodySmall
+                                ?.copyWith(color: scheme.onSurfaceVariant),
+                          ),
+                        ),
+                      ],
                     ),
                   ],
                 ),

@@ -163,6 +163,7 @@ class ProposalService {
           'startAt',
           'endAt',
           'priority',
+          'remindKind',
           'status'
         };
         final fields = <String, dynamic>{};
@@ -215,6 +216,11 @@ class ProposalService {
     TaskPriority.normal,
     TaskPriority.minor
   };
+  static const _taskRemindKinds = {
+    TaskRemindKind.notification,
+    TaskRemindKind.sticky,
+    TaskRemindKind.alarm
+  };
   static const _messagePriorities = {
     MessagePriority.red,
     MessagePriority.yellow,
@@ -256,6 +262,9 @@ class ProposalService {
         if (_optEnum(args, 'priority', _taskPriorities) != null) {
           return _optEnum(args, 'priority', _taskPriorities);
         }
+        if (_optEnum(args, 'remindKind', _taskRemindKinds) != null) {
+          return _optEnum(args, 'remindKind', _taskRemindKinds);
+        }
         if (_optDate(args, 'startAt') != null) return _optDate(args, 'startAt');
         if (_optDate(args, 'endAt') != null) return _optDate(args, 'endAt');
         if (args['kind'] == TaskKind.range && args['endAt'] == null) {
@@ -283,6 +292,7 @@ class ProposalService {
           'startAt',
           'endAt',
           'priority',
+          'remindKind',
           'status'
         };
         if (!args.keys.any(mutable.contains)) return '没有要修改的字段';
@@ -296,6 +306,9 @@ class ProposalService {
         }
         if (_optEnum(args, 'priority', _taskPriorities) != null) {
           return _optEnum(args, 'priority', _taskPriorities);
+        }
+        if (_optEnum(args, 'remindKind', _taskRemindKinds) != null) {
+          return _optEnum(args, 'remindKind', _taskRemindKinds);
         }
         if (_optEnum(args, 'status', {TaskStatus.active, TaskStatus.done}) !=
             null) {

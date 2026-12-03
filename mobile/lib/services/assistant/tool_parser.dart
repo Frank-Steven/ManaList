@@ -10,6 +10,11 @@ import 'dart:convert';
 ///   返回，由上层回写「一个动作未能理解，已跳过」；
 /// - 流中断（[finish] interrupted=true）：未闭合块整体丢弃。
 ///
+/// 2026-12 容错②：本地/小模型常见的**伪函数调用格式**
+/// `call:tool.name{k:v,k:v}`（不走围栏，甚至多个调用挤在一行）也抽成
+/// 工具块——用户实测截图：模型连发 5 个 attachment.read 全部裸显在正文里。
+/// 围栏格式仍是唯一正式格式（提示词已声明）；伪调用只兜基本参数形态。
+///
 /// 去重键：块序号为每个解析器实例内 0 起递增（对应一条 assistant 消息的
 /// blockIndex）；与 chatMessageId 组合即 details §2.3 的去重键
 /// （落库提案 id = '<chatMessageId>_b<blockIndex>'，见 proposal_service）。
@@ -96,8 +101,9 @@ class ToolBlockParser {
   /// 喂入一段增量文本。
   ///
   /// TEXT 段尽量增量上屏：完整行立即处理；未完成的尾行若不含 '`'
-  /// （不可能变成围栏行）也立即上屏，含 '`' 的尾行暂存等下一段——
-  /// 保证围栏跨 chunk 拆分时不被误判成普通文本。
+  /// （不可能变成围栏行）也立即上屏，含 '`' 或可能是半截伪调用
+  /// （`call:` 前缀/未闭合参数）的尾行暂存等下一段——
+  /// 保证围栏与伪调用跨 chunk 拆分时不被误判成普通文本。
   ToolFeedResult feed(String delta) {
     if (delta.isEmpty) return const ToolFeedResult();
     _lineBuffer += delta;
@@ -112,7 +118,8 @@ class ToolBlockParser {
     }
     if (_state == _State.text &&
         _lineBuffer.isNotEmpty &&
-        !_lineBuffer.contains('`')) {
+        !_lineBuffer.contains('`') &&
+        !_couldBePendingCall(_lineBuffer)) {
       text.write(_lineBuffer);
       _lineBuffer = '';
     }
@@ -159,6 +166,11 @@ class ToolBlockParser {
           _blockBuffer.clear();
           return;
         }
+      }
+      // 2026-12 容错②：伪函数调用格式（正文与调用可能挤在同一行）
+      if (line.contains('call:')) {
+        _extractInlineCalls(line, lineWithNl, text, blocks);
+        return;
       }
       text.write(lineWithNl);
       return;
@@ -211,4 +223,106 @@ class ToolBlockParser {
       parseError: args == null || args is Map ? null : 'args 须为 JSON 对象',
     );
   }
+
+  /// 伪函数调用（2026-12 容错②）：`call:tool.name{args}`。
+  /// 工具名必须含点（task.create 形态），参数不含嵌套大括号。
+  static final _inlineCallRe = RegExp(
+      r'call:([a-zA-Z][a-zA-Z0-9]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)+)\{([^{}]*)\}');
+
+  /// 尾行是否可能是**半截伪调用**：含 `call:`（参数可能未闭合），
+  /// 或行尾是 `call:` 的前缀（前缀跨 chunk 拆分）。命中的尾行暂存，
+  /// 等下一段/换行再判定——与含 '`' 尾行的处理同口径。
+  static bool _couldBePendingCall(String s) {
+    if (s.contains('call:')) return true;
+    const prefix = 'call:';
+    final tail = s.length <= prefix.length
+        ? s
+        : s.substring(s.length - prefix.length);
+    for (var k = tail.length; k >= 1; k--) {
+      if (prefix.startsWith(tail.substring(tail.length - k))) return true;
+    }
+    return false;
+  }
+
+  /// 行内抽取全部伪调用：调用抽成工具块，其余文本原样上屏。
+  /// 行尾换行只在有文本上屏时补回（整行都是调用时一行抹掉，不留空行）。
+  void _extractInlineCalls(String line, String lineWithNl, StringBuffer text,
+      List<ParsedToolBlock> blocks) {
+    final before0 = text.length;
+    var last = 0;
+    var matched = false;
+    for (final m in _inlineCallRe.allMatches(line)) {
+      final before = line.substring(last, m.start);
+      if (before.trim().isNotEmpty) text.write(before);
+      blocks.add(_inlineCallBlock(m.group(1)!, m.group(2)!));
+      last = m.end;
+      matched = true;
+    }
+    if (!matched) {
+      text.write(lineWithNl);
+      return;
+    }
+    final after = line.substring(last);
+    if (after.trim().isNotEmpty) text.write(after);
+    if (text.length > before0) text.write('\n');
+  }
+
+  ParsedToolBlock _inlineCallBlock(String tool, String argsRaw) {
+    final raw = 'call:$tool{$argsRaw}';
+    final index = _blockIndex++;
+    final args = parseInlineCallArgs(argsRaw);
+    if (args == null) {
+      return ParsedToolBlock(
+          index: index, raw: raw, parseError: '伪调用参数解析失败');
+    }
+    return ParsedToolBlock(index: index, tool: tool, args: args, raw: raw);
+  }
+}
+
+/// 伪调用参数解析（2026-12 容错②，纯函数便于单测）：
+/// `k:v,k:v` 简写（兼容带引号字符串/数字/布尔；引号内逗号不断开），
+/// 或完整 JSON 对象。返回 null = 无法解析（上层按「未能理解」处理）。
+/// 值里的冒号（如时间 "18:00"）不受影响——只在首个冒号处切键。
+Map<String, dynamic>? parseInlineCallArgs(String raw) {
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) return <String, dynamic>{};
+  if (trimmed.startsWith('{')) {
+    try {
+      final d = jsonDecode(trimmed);
+      if (d is Map) return d.cast<String, dynamic>();
+    } catch (_) {
+      // 落到 null
+    }
+    return null;
+  }
+  // 顶层逗号切分（双引号内的逗号不算）
+  final parts = <String>[];
+  var inQuote = false;
+  var start = 0;
+  for (var i = 0; i < trimmed.length; i++) {
+    final c = trimmed[i];
+    if (c == '"') inQuote = !inQuote;
+    if (c == ',' && !inQuote) {
+      parts.add(trimmed.substring(start, i));
+      start = i + 1;
+    }
+  }
+  parts.add(trimmed.substring(start));
+  final out = <String, dynamic>{};
+  for (final part in parts) {
+    final colon = part.indexOf(':');
+    if (colon <= 0) return null;
+    final key = part.substring(0, colon).trim();
+    var value = part.substring(colon + 1).trim();
+    if (key.isEmpty || value.isEmpty) return null;
+    if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+      value = value.substring(1, value.length - 1);
+    }
+    out[key] = switch (value) {
+      'true' => true,
+      'false' => false,
+      _ => num.tryParse(value) ?? value,
+    };
+  }
+  return out;
 }

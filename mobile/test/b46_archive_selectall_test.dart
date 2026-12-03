@@ -232,8 +232,8 @@ void main() {
   });
 
   group('迁移', () {
-    test('dbVersion 升到 18（v15 撤销备份 + v16 回合检查点 + v17 对话内图片 + v18 任务依赖）', () {
-      expect(AppDatabase.dbVersion, 18);
+    test('dbVersion 升到 19（v15 撤销备份 + v16 回合检查点 + v17 对话内图片 + v18 任务依赖 + v19 提醒档位）', () {
+      expect(AppDatabase.dbVersion, 19);
     });
 
     test('v14 老库迁移：缺备份表 → 迁移后建齐，旧数据不动，幂等', () async {

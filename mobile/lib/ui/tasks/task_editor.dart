@@ -6,6 +6,7 @@ import 'package:uuid/uuid.dart';
 import '../../models/message.dart';
 import '../../models/task.dart';
 import '../../services/database.dart';
+import '../../services/reminder_service.dart';
 import '../../services/task_scale.dart';
 import '../../services/text_width.dart';
 import '../shared/segmented_selector.dart';
@@ -100,6 +101,7 @@ class _TaskEditorSheetState extends State<_TaskEditorSheet>
   DateTime? _startAt;
   DateTime? _endAt;
   late String _priority;
+  late String _remindKind;
   late bool _isAnnual;
   String? _sourceMessageId;
   Message? _sourceMessage;
@@ -122,6 +124,7 @@ class _TaskEditorSheetState extends State<_TaskEditorSheet>
     _startAt = _fromMs(e?.startAt ?? widget.seedStartAt);
     _endAt = _fromMs(e?.endAt ?? widget.seedEndAt);
     _priority = e?.priority ?? TaskPriority.normal;
+    _remindKind = e?.remindKind ?? TaskRemindKind.notification;
     _isAnnual = e?.isAnnual ?? false;
     _sourceMessageId = widget.sourceMessageId ?? e?.sourceMessageId;
     _flashCtrl = AnimationController(
@@ -361,6 +364,7 @@ class _TaskEditorSheetState extends State<_TaskEditorSheet>
       startAt: start?.millisecondsSinceEpoch,
       endAt: end?.millisecondsSinceEpoch,
       priority: _priority,
+      remindKind: _remindKind,
       isAnnual: _isAnnual,
       sourceMessageId: _sourceMessageId,
       status: e?.status ?? TaskStatus.active,
@@ -497,6 +501,54 @@ class _TaskEditorSheetState extends State<_TaskEditorSheet>
                   ),
                 ],
               ),
+            ),
+            const SizedBox(height: 12),
+            // 提醒档位（2026-12 用户定稿）：有开始时间的任务到点提醒，
+            // 通知可滑走 / 常驻需手动关闭 / 闹钟全屏响铃。无时间任务不排提醒。
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Text('提醒', style: Theme.of(context).textTheme.labelLarge),
+                    if (_startAt == null) ...[
+                      const SizedBox(width: 8),
+                      Text('设置开始时间后到点提醒',
+                          style: TextStyle(
+                              fontSize: 12, color: scheme.onSurfaceVariant)),
+                    ],
+                  ],
+                ),
+                const SizedBox(height: 6),
+                IgnorePointer(
+                  ignoring: _startAt == null,
+                  child: Opacity(
+                    opacity: _startAt == null ? 0.45 : 1,
+                    child: SegmentedSelector<int>(
+                      values: const [0, 1, 2],
+                      labels: [
+                        for (final k in TaskRemindKind.all)
+                          TaskRemindKind.label(k),
+                      ],
+                      icons: const [
+                        Icons.notifications_outlined,
+                        Icons.push_pin_outlined,
+                        Icons.alarm,
+                      ],
+                      height: 36,
+                      selected: TaskRemindKind.all.indexOf(_remindKind),
+                      onChanged: (i) {
+                        setState(() => _remindKind = TaskRemindKind.all[i]);
+                        // 闹钟档需要全屏 intent 权限（Android 14+ 默认关）：
+                        // 在用户主动选择时请求一次，结果缓存给排程降级用
+                        if (TaskRemindKind.all[i] == TaskRemindKind.alarm) {
+                          ReminderService.instance.requestFullScreenIntent();
+                        }
+                      },
+                    ),
+                  ),
+                ),
+              ],
             ),
             const SizedBox(height: 12),
             // 尺度（设计 §7，v2.1）：只读展示当前派生时间尺度，随时间选择实时变化

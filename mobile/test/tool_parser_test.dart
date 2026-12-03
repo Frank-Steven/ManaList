@@ -94,6 +94,73 @@ void main() {
     });
   });
 
+  group('伪函数调用容错（2026-12 用户实测：小模型输出 call:tool{...}）', () {
+    test('整行单个伪调用 → 抽成工具块，正文不留痕迹', () {
+      final p = ToolBlockParser();
+      final r = p.feed('好的。\ncall:task.list{status:active,limit:20}\n');
+      expect(r.text, '好的。\n');
+      expect(r.blocks.single.tool, 'task.list');
+      expect(r.blocks.single.args, {'status': 'active', 'limit': 20});
+    });
+
+    test('一行多个伪调用（截图场景：5 个 attachment.read 连发）', () {
+      final p = ToolBlockParser();
+      final r = p.feed('call:attachment.read{id:f1,type:file}'
+          'call:attachment.read{id:f2,type:file}\n');
+      expect(r.text, isEmpty, reason: '整行都是调用时不留空行');
+      expect(r.blocks.length, 2);
+      expect(r.blocks[0].tool, 'attachment.read');
+      expect(r.blocks[0].args, {'id': 'f1', 'type': 'file'});
+      expect(r.blocks[1].index, 1, reason: '与围栏块共用同一去重序号');
+    });
+
+    test('正文与调用挤在同一行：文本保留、调用抽出', () {
+      final p = ToolBlockParser();
+      final r = p.feed('我看看附件 call:note.read{noteId:n1} 就这样\n');
+      expect(r.text, contains('我看看附件'));
+      expect(r.text, contains('就这样'));
+      expect(r.text, isNot(contains('call:')));
+      expect(r.blocks.single.tool, 'note.read');
+    });
+
+    test('参数解析：时间值里的冒号不断键；引号内逗号不断开；布尔/数字转型', () {
+      expect(parseInlineCallArgs('startAt:2026-12-03T18:00'),
+          {'startAt': '2026-12-03T18:00'});
+      expect(parseInlineCallArgs('title:"买菜，牛奶",limit:3,flag:true'),
+          {'title': '买菜，牛奶', 'limit': 3, 'flag': true});
+      expect(parseInlineCallArgs(''), isEmpty);
+      expect(parseInlineCallArgs('{"id":"f1","type":"file"}'),
+          {'id': 'f1', 'type': 'file'});
+      expect(parseInlineCallArgs('没有键'), isNull);
+    });
+
+    test('伪调用参数非法：块带 parseError，文本流不中断', () {
+      final p = ToolBlockParser();
+      final r = p.feed('前文\ncall:task.list{乱写的}\n后文\n');
+      expect(r.blocks.single.ok, isFalse);
+      expect(r.text, '前文\n后文\n');
+    });
+
+    test('伪调用跨 chunk 拆分：尾行暂存，拼齐后抽出', () {
+      final p = ToolBlockParser();
+      final r1 = p.feed('好的\ncall:task.li');
+      expect(r1.text, '好的\n', reason: '行尾是 call: 前缀，暂存不上屏');
+      final r2 = p.feed('st{status:act');
+      expect(r2.text, isEmpty, reason: '半截调用继续暂存');
+      final r3 = p.feed('ive}\n完');
+      expect(r3.blocks.single.tool, 'task.list');
+      expect(r3.blocks.single.args, {'status': 'active'});
+      expect(r3.text, '完', reason: '调用抽走后尾随文本正常上屏');
+    });
+
+    test('普通文本里的 call: 字样不误抽（没有完整 {…}）', () {
+      final p = ToolBlockParser();
+      final r = p.feed('文档说 call: 是伪格式，别用\n');
+      expect(r.text, '文档说 call: 是伪格式，别用\n');
+      expect(r.blocks, isEmpty);
+    });
+  });
+
   group('流中断（details §2.2）', () {
     test('未闭合块整体丢弃，已闭合块保留', () {
       final p = ToolBlockParser();

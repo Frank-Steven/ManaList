@@ -384,6 +384,8 @@ class ProposalExecutor {
           startAt: _parseLocalMs(args['startAt']),
           endAt: _parseLocalMs(args['endAt']),
           priority: args['priority'] as String? ?? TaskPriority.normal,
+          remindKind:
+              args['remindKind'] as String? ?? TaskRemindKind.notification,
           status: TaskStatus.active,
           createdAt: now,
           updatedAt: now,
@@ -421,6 +423,9 @@ class ProposalExecutor {
         }
         if (args.containsKey('priority')) {
           next = next.copyWith(priority: args['priority'] as String);
+        }
+        if (args.containsKey('remindKind')) {
+          next = next.copyWith(remindKind: args['remindKind'] as String);
         }
         if (args.containsKey('status')) {
           next = next.copyWith(status: args['status'] as String);

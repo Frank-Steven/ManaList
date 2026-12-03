@@ -60,6 +60,7 @@ Future<void> createBaseTables(Database db) async {
       is_annual INTEGER NOT NULL DEFAULT 0,
       source_message_id TEXT,
       status TEXT NOT NULL DEFAULT 'active',
+      remind_kind TEXT NOT NULL DEFAULT 'notification',
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL,
       parent_id TEXT

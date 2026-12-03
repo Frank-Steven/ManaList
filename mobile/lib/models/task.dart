@@ -19,6 +19,24 @@ class TaskStatus {
   static const archived = 'archived';
 }
 
+/// 定时提醒档位（2026-12 用户定稿，v19 落库 tasks.remind_kind）：
+/// - [notification]：普通通知（到点一条，可滑走）——存量任务的默认行为；
+/// - [sticky]：常驻通知——不可滑走，需手动点「完成」或「关闭」；
+/// - [alarm]：闹钟——全屏 intent + 按系统/渠道设置响铃或振动，需手动关闭。
+class TaskRemindKind {
+  static const notification = 'notification';
+  static const sticky = 'sticky';
+  static const alarm = 'alarm';
+
+  static const all = [notification, sticky, alarm];
+
+  static String label(String kind) => switch (kind) {
+        sticky => '常驻通知',
+        alarm => '闹钟',
+        _ => '通知',
+      };
+}
+
 /// 派生展示类型（由 kind + 时间得出，不落库）。
 enum TaskDerivedType { plain, timePointTask, timeRangeTask }
 
@@ -40,6 +58,9 @@ class Task {
   /// 旧存档回放，代码不再读写（甘特视图里读它的地方恒拿到 null）。
   final String? parentId;
   final String status;
+
+  /// 提醒档位（[TaskRemindKind]；默认普通通知）。提醒时刻 = startAt。
+  final String remindKind;
   final int createdAt;
   final int updatedAt;
 
@@ -55,6 +76,7 @@ class Task {
     this.sourceMessageId,
     this.parentId,
     this.status = TaskStatus.active,
+    this.remindKind = TaskRemindKind.notification,
     required this.createdAt,
     required this.updatedAt,
   });
@@ -88,6 +110,8 @@ class Task {
         sourceMessageId: row['source_message_id'] as String?,
         parentId: row['parent_id'] as String?,
         status: row['status'] as String,
+        remindKind:
+            row['remind_kind'] as String? ?? TaskRemindKind.notification,
         createdAt: (row['created_at'] as num).toInt(),
         updatedAt: (row['updated_at'] as num).toInt(),
       );
@@ -104,6 +128,7 @@ class Task {
         'source_message_id': sourceMessageId,
         'parent_id': parentId,
         'status': status,
+        'remind_kind': remindKind,
         'created_at': createdAt,
         'updated_at': updatedAt,
       };
@@ -120,6 +145,7 @@ class Task {
     String? Function()? sourceMessageId,
     String? Function()? parentId,
     String? status,
+    String? remindKind,
     int? createdAt,
     int? updatedAt,
   }) =>
@@ -137,6 +163,7 @@ class Task {
             : this.sourceMessageId,
         parentId: parentId != null ? parentId() : this.parentId,
         status: status ?? this.status,
+        remindKind: remindKind ?? this.remindKind,
         createdAt: createdAt ?? this.createdAt,
         updatedAt: updatedAt ?? this.updatedAt,
       );

@@ -58,6 +58,8 @@ const List<ToolSpec> kToolSpecs = [
     paramsDoc: 'title(必填, 不超过20字); description; kind: point|range(默认point); '
         'startAt/endAt: 本地时间 "YYYY-MM-DDTHH:mm"(point只需startAt, 无时间可省略); '
         'priority: important|normal|minor(默认normal); '
+        'remindKind: notification|sticky|alarm(默认notification, 有startAt才生效: '
+        'notification到点一条可滑走/sticky常驻需手动关闭/alarm闹钟响铃); '
         'dependsOn: 依赖任务id列表(可选, 这些任务先完成后本任务才就绪)',
     example:
         '{"tool":"task.create","args":{"title":"买菜","startAt":"2026-10-29T18:00"}}',
@@ -67,7 +69,7 @@ const List<ToolSpec> kToolSpecs = [
     kind: ToolKind.write,
     description: '修改一个未归档任务的一个或多个字段',
     paramsDoc: 'id(必填); 可改字段: title/description/kind/startAt/endAt/priority/'
-        'status(active|done)。已归档任务不可修改',
+        'remindKind(notification|sticky|alarm)/status(active|done)。已归档任务不可修改',
     example:
         '{"tool":"task.update","args":{"id":"<任务id>","priority":"important"}}',
   ),
@@ -211,6 +213,8 @@ String buildToolSpecPrompt(DateTime now) {
         '执行后你会收到提案数量汇总，不要声称消息已被标记或任务已创建。')
     ..writeln('4. 已归档任务不可修改/删除；没有删除笔记/文件的工具；不要触碰设置与密钥。')
     ..writeln('5. 引用库中实体时使用其真实 id（附件以 [#note:标题] 等形式给出上下文）。')
+    ..writeln('6. 工具调用**只能**用上面的 ```tool 围栏格式；禁止输出 '
+        'call:工具名{参数} 之类的伪函数调用文本。')
     ..writeln()
     ..writeln('## 工具清单');
   for (final s in kToolSpecs) {
