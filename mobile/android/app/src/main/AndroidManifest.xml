@@ -7,6 +7,8 @@
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM"/>
     <!-- 开机后由 flutter_local_notifications 重新调度提醒 -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+    <!-- 闹钟档提醒的全屏 intent（Android 14+ 默认关，未授权时降级 heads-up） -->
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT"/>
     <!-- 引导用户把应用加入电池优化白名单（v2.6 保活） -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
     <!-- 短信导入的 READ_SMS 已随 v3 阶段 3 移除（design-v3 §3.2） -->

@@ -16,6 +16,9 @@ import 'assistant/models.dart';
 import 'crdt.dart';
 import 'fold_markers.dart' show isChatSource;
 import 'reminder_service.dart';
+export 'database_migrations.dart';
+
+import 'database_migrations.dart';
 
 /// 收件箱按应用筛选用的来源应用项。
 class SourceApp {
@@ -38,443 +41,6 @@ int? _intOrNull(dynamic v) => v == null ? null : (v as num).toInt();
 ///
 /// v6 的 message_task_links 表在 v8 被 task_anchors 取代并 DROP；
 /// 以下两个函数仅保留给 v5→v6 升级链使用（全新安装不再建 links 表）。
-Future<void> createMessageTaskLinksTable(DatabaseExecutor db) async {
-  await db.execute('''
-    CREATE TABLE IF NOT EXISTS message_task_links(
-      message_id TEXT NOT NULL,
-      task_id TEXT NOT NULL,
-      created_at INTEGER NOT NULL,
-      PRIMARY KEY(message_id, task_id)
-    )
-  ''');
-  await db.execute(
-      'CREATE INDEX IF NOT EXISTS idx_links_task ON message_task_links(task_id)');
-}
-
-/// v5 → v6 数据迁移：把旧的 1:1 绑定（messages.linked_task_id 与
-/// tasks.source_message_id 两个方向）灌进关联表。旧的列保留不删（兼容只读回放）。
-Future<void> migrateLinksToV6(DatabaseExecutor db) async {
-  final now = DateTime.now().millisecondsSinceEpoch;
-  await db.rawInsert('''
-    INSERT OR IGNORE INTO message_task_links(message_id, task_id, created_at)
-    SELECT id, linked_task_id, ? FROM messages WHERE linked_task_id IS NOT NULL
-  ''', [now]);
-  await db.rawInsert('''
-    INSERT OR IGNORE INTO message_task_links(message_id, task_id, created_at)
-    SELECT source_message_id, id, ? FROM tasks WHERE source_message_id IS NOT NULL
-  ''', [now]);
-}
-
-/// DB v8 建表（design-v3 §1.1/§1.3/§1.4）：task_anchors / files /
-/// conversations / chat_messages / change_proposals。onCreate 与 v8 迁移共用。
-///
-/// v9 起初始建表直接带上新列（files.folder、conversations.draft_attachments）；
-/// 老库升级链走 [migrateToV9] 的幂等 ALTER（先查 PRAGMA 再加列），两条路径收敛。
-Future<void> createV8Tables(DatabaseExecutor db) async {
-  await db.execute('''
-    CREATE TABLE IF NOT EXISTS task_anchors(
-      id TEXT PRIMARY KEY,
-      task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-      target_type TEXT NOT NULL,
-      target_id TEXT NOT NULL,
-      label TEXT,
-      created_by TEXT NOT NULL,
-      created_at INTEGER NOT NULL
-    )
-  ''');
-  await db.execute(
-      'CREATE INDEX IF NOT EXISTS idx_anchors_task ON task_anchors(task_id)');
-  await db.execute(
-      'CREATE INDEX IF NOT EXISTS idx_anchors_target ON task_anchors(target_type, target_id)');
-  await db.execute('''
-    CREATE TABLE IF NOT EXISTS files(
-      id TEXT PRIMARY KEY,
-      name TEXT NOT NULL,
-      mime_type TEXT,
-      size INTEGER,
-      local_path TEXT NOT NULL,
-      source TEXT NOT NULL,
-      folder TEXT NOT NULL DEFAULT '',
-      created_at INTEGER NOT NULL
-    )
-  ''');
-  await db.execute('''
-    CREATE TABLE IF NOT EXISTS conversations(
-      id TEXT PRIMARY KEY,
-      title TEXT NOT NULL,
-      model_config_id TEXT,
-      draft_attachments TEXT NOT NULL DEFAULT '[]',
-      pinned INTEGER NOT NULL DEFAULT 0,
-      created_at INTEGER NOT NULL,
-      updated_at INTEGER NOT NULL
-    )
-  ''');
-  await db.execute('''
-    CREATE TABLE IF NOT EXISTS chat_messages(
-      id TEXT PRIMARY KEY,
-      conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
-      role TEXT NOT NULL,
-      content TEXT NOT NULL,
-      attachments TEXT,
-      status TEXT NOT NULL,
-      thinking TEXT,
-      thinking_ms INTEGER,
-      created_at INTEGER NOT NULL
-    )
-  ''');
-  await db.execute('''
-    CREATE TABLE IF NOT EXISTS change_proposals(
-      id TEXT PRIMARY KEY,
-      conversation_id TEXT REFERENCES conversations(id) ON DELETE SET NULL,
-      batch_id TEXT,
-      tool TEXT NOT NULL,
-      summary TEXT NOT NULL,
-      payload TEXT NOT NULL,
-      status TEXT NOT NULL,
-      created_at INTEGER NOT NULL,
-      resolved_at INTEGER
-    )
-  ''');
-  await db.execute(
-      'CREATE INDEX IF NOT EXISTS idx_proposals_status ON change_proposals(status)');
-}
-
-/// v7 → v8 迁移（design-v3 §1.5）：message_task_links 全量行 +
-/// messages.linked_task_id 非空行 → task_anchors（按 (message_id, task_id)
-/// 去重，悬挂引用跳过），marker 以空格分隔追加到对应消息正文末尾；
-/// 完成后 DROP message_task_links；notes 加 attachments 列。
-///
-/// 锚点 id 为新的小写 uuid，created_by='user'，label 取任务标题快照。
-/// content_hash 不在此重算：迁移产生的尾部空格差异不应改变既有去重语义
-/// （details §1.4 的重算只约束编辑与锚点插入/移除路径）。
-Future<void> migrateToV8(DatabaseExecutor db) async {
-  await createV8Tables(db);
-
-  final taskTitles = {
-    for (final r in await db.query('tasks', columns: ['id', 'title']))
-      r['id'] as String: r['title'] as String,
-  };
-  final messageRows =
-      await db.query('messages', columns: ['id', 'body', 'created_at', 'linked_task_id']);
-  final bodies = {for (final r in messageRows) r['id'] as String: r['body'] as String};
-
-  // (messageId, taskId, createdAt)，按关联创建时间升序收集、去重、悬挂跳过
-  final pairs = <(String, String, int)>[];
-  final seen = <String>{};
-  void add(String messageId, String taskId, int createdAt) {
-    if (!seen.add('$messageId|$taskId')) return;
-    if (!taskTitles.containsKey(taskId)) return; // 任务已删：悬挂引用
-    if (!bodies.containsKey(messageId)) return; // 消息已删：悬挂引用
-    pairs.add((messageId, taskId, createdAt));
-  }
-
-  final linkRows =
-      await db.query('message_task_links', orderBy: 'created_at ASC');
-  for (final r in linkRows) {
-    add(r['message_id'] as String, r['task_id'] as String,
-        (r['created_at'] as num).toInt());
-  }
-  for (final r in messageRows) {
-    final linked = r['linked_task_id'] as String?;
-    if (linked != null) {
-      add(r['id'] as String, linked, (r['created_at'] as num).toInt());
-    }
-  }
-
-  const uuid = Uuid();
-  final markersByMessage = <String, List<String>>{};
-  for (final (messageId, taskId, createdAt) in pairs) {
-    final anchorId = uuid.v4();
-    await db.insert('task_anchors', {
-      'id': anchorId,
-      'task_id': taskId,
-      'target_type': AnchorTargetType.message,
-      'target_id': messageId,
-      'label': taskTitles[taskId],
-      'created_by': AnchorCreatedBy.user,
-      'created_at': createdAt,
-    });
-    markersByMessage
-        .putIfAbsent(messageId, () => [])
-        .add(anchorMarker(anchorId));
-  }
-  for (final entry in markersByMessage.entries) {
-    final body = bodies[entry.key]!;
-    final markers = entry.value.join(' ');
-    await db.update(
-      'messages',
-      {'body': body.isEmpty ? markers : '$body $markers'},
-      where: 'id = ?',
-      whereArgs: [entry.key],
-    );
-  }
-
-  await db.execute('DROP TABLE message_task_links');
-  // 升级链上 notes 可能是新建的（已带 attachments 列），先查再加。
-  final noteCols = await db.rawQuery('PRAGMA table_info(notes)');
-  if (!noteCols.any((c) => c['name'] == 'attachments')) {
-    await db.execute(
-        "ALTER TABLE notes ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'");
-  }
-}
-
-/// v8 → v9 迁移：files 加 folder 列（路径式虚拟文件夹，'' = 根目录）；
-/// conversations 加 draft_attachments 列（草稿附件 JSON 数组 [{type,id}]，
-/// 库页「发送给助理」与对话页附件选择器的落点，发送后清空）。
-/// 幂等：先查 PRAGMA 再 ALTER，初始建表（createV8Tables）已带新列时不重复加。
-Future<void> migrateToV9(DatabaseExecutor db) async {
-  final fileCols = await db.rawQuery('PRAGMA table_info(files)');
-  if (!fileCols.any((c) => c['name'] == 'folder')) {
-    await db.execute(
-        "ALTER TABLE files ADD COLUMN folder TEXT NOT NULL DEFAULT ''");
-  }
-  final convCols = await db.rawQuery('PRAGMA table_info(conversations)');
-  if (!convCols.any((c) => c['name'] == 'draft_attachments')) {
-    await db.execute(
-        "ALTER TABLE conversations ADD COLUMN draft_attachments TEXT NOT NULL DEFAULT '[]'");
-  }
-}
-
-/// v9 → v10 迁移：library_folders 表（空文件夹持久化，2026-11-01）。
-/// v9 的文件夹只由文件 folder 字段派生（虚拟），会话内新建的空文件夹
-/// 重启即丢；v10 起新建文件夹落表，列表/移动选择器派生时与文件
-/// folder 字段取并集（空文件夹删除 = 删表内行）。
-Future<void> migrateToV10(DatabaseExecutor db) async {
-  await db.execute('''
-    CREATE TABLE IF NOT EXISTS library_folders(
-      path TEXT PRIMARY KEY,
-      created_at INTEGER NOT NULL
-    )
-  ''');
-}
-
-/// v10 → v11 迁移：conversations.pinned（对话置顶，assistant-v4 批次 D，
-/// assistant-v4-ui §2.2：置顶区排在普通区之前，区间细分隔线）。
-/// PRAGMA 守卫保证幂等（onCreate 的新表已带该列时跳过）。
-Future<void> migrateToV11(DatabaseExecutor db) async {
-  final cols = await db.rawQuery('PRAGMA table_info(conversations)');
-  if (!cols.any((c) => c['name'] == 'pinned')) {
-    await db.execute(
-        'ALTER TABLE conversations ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0');
-  }
-}
-
-/// v13（F33）：chat_messages.thinking —— 助手思考文本落库。
-/// PRAGMA 守卫保证幂等（onCreate 的新表已带该列时跳过）。
-Future<void> migrateToV13(DatabaseExecutor db) async {
-  final cols = await db.rawQuery('PRAGMA table_info(chat_messages)');
-  if (!cols.any((c) => c['name'] == 'thinking')) {
-    await db.execute('ALTER TABLE chat_messages ADD COLUMN thinking TEXT');
-  }
-}
-
-/// v14（F35 收尾）：chat_messages.thinking_ms —— 思考耗时落库，
-/// 否则回合结束后只能显示「已思考 0s」。PRAGMA 守卫保证幂等。
-Future<void> migrateToV14(DatabaseExecutor db) async {
-  final cols = await db.rawQuery('PRAGMA table_info(chat_messages)');
-  if (!cols.any((c) => c['name'] == 'thinking_ms')) {
-    await db.execute('ALTER TABLE chat_messages ADD COLUMN thinking_ms INTEGER');
-  }
-}
-
-/// v15（B46）：已归档「全选批量删除」的一次性撤销备份。
-///
-/// 备份的是**完整原行**（row_json），恢复不依赖 Messages 模型字段增减；
-/// 锚点单独一张表（删消息会级联删 task_anchors，恢复必须**先 messages 后 anchors**）。
-/// onCreate 与 v14→v15 迁移共用，IF NOT EXISTS 保证幂等。
-Future<void> migrateToV15(DatabaseExecutor db) async {
-  await db.execute('''
-    CREATE TABLE IF NOT EXISTS undo_deleted_messages(
-      batch_id TEXT NOT NULL,
-      message_id TEXT NOT NULL,
-      row_json TEXT NOT NULL,
-      created_at INTEGER NOT NULL,
-      PRIMARY KEY(batch_id, message_id)
-    )
-  ''');
-  await db.execute('''
-    CREATE TABLE IF NOT EXISTS undo_deleted_anchors(
-      batch_id TEXT NOT NULL,
-      anchor_id TEXT NOT NULL,
-      row_json TEXT NOT NULL,
-      created_at INTEGER NOT NULL,
-      PRIMARY KEY(batch_id, anchor_id)
-    )
-  ''');
-  await db.execute(
-      'CREATE INDEX IF NOT EXISTS idx_undo_msgs_created ON undo_deleted_messages(created_at)');
-  await db.execute(
-      'CREATE INDEX IF NOT EXISTS idx_undo_anchors_created ON undo_deleted_anchors(created_at)');
-}
-
-/// v16（R03-A6）：回合检查点 —— 崩溃/被杀后重启恢复在途回合。
-///
-/// 只存「恢复请求所需的最小状态」：已生成正文/思考、下一个待处理块序号、
-/// 已用续跑轮数、输入文本与附件。恢复走「重发请求 + 跳过已处理块」，
-/// **不是**续接上游流。onCreate 与 v15→v16 迁移共用，IF NOT EXISTS 保证幂等。
-Future<void> migrateToV16(DatabaseExecutor db) async {
-  await db.execute('''
-    CREATE TABLE IF NOT EXISTS assistant_turn_checkpoints(
-      assistant_message_id TEXT PRIMARY KEY,
-      conversation_id TEXT NOT NULL,
-      phase TEXT NOT NULL,
-      visible_text TEXT NOT NULL DEFAULT '',
-      thinking_text TEXT NOT NULL DEFAULT '',
-      next_block_index INTEGER NOT NULL DEFAULT 0,
-      continuation_round INTEGER NOT NULL DEFAULT 0,
-      input_text TEXT NOT NULL,
-      input_attachments TEXT NOT NULL DEFAULT '[]',
-      reasoning TEXT,
-      updated_at INTEGER NOT NULL
-    )
-  ''');
-  await db.execute(
-      'CREATE INDEX IF NOT EXISTS idx_turn_checkpoints_conversation ON assistant_turn_checkpoints(conversation_id)');
-}
-/// op_log 建表（crdt.md §2.2/§7，DB v12）。onCreate 与 v12 迁移共用。
-Future<void> createOpLogTable(DatabaseExecutor db) async {
-  await db.execute('''
-    CREATE TABLE IF NOT EXISTS op_log(
-      op_id TEXT PRIMARY KEY,
-      actor TEXT NOT NULL,
-      lamport INTEGER NOT NULL,
-      target TEXT NOT NULL,
-      kind TEXT NOT NULL,
-      payload TEXT,
-      base TEXT,
-      created_at INTEGER NOT NULL
-    )
-  ''');
-  await db.execute(
-      'CREATE INDEX IF NOT EXISTS idx_op_log_target ON op_log(target)');
-  await db.execute(
-      'CREATE INDEX IF NOT EXISTS idx_op_log_lamport ON op_log(lamport)');
-}
-
-/// v11 → v12 迁移（crdt.md §7 + anchors-v2.md §6，同窗口）：
-/// 1. 新增 op_log 表（现有物化状态视为 lamport=0 的初始折叠，不补历史 op）；
-/// 2. 行内 marker 锚点 → 对象级锚点：剥离 messages/notes 正文中的
-///    ⟦task:<id>⟧ marker；note 锚点改写为所属章节（target_type='chapter'）；
-///    同一 (task_id, target_type, target_id) 多条去重保留最早 created_at；
-///    受影响消息的 content_hash 按原文明文重算（OR IGNORE 防撞 UNIQUE）。
-Future<void> migrateToV12(DatabaseExecutor db) async {
-  await createOpLogTable(db);
-  await normalizeAnchorsToObjectLevel(db);
-}
-
-/// 行内 marker → 对象级锚点归一化（anchors-v2.md §6）：
-/// 1. note 锚点改写为所属章节（target_type='chapter'），悬挂行删除；
-/// 2. 同一 (task_id, target_type, target_id) 多条去重，保留最早 created_at；
-/// 3. 剥离 messages/notes 正文中的 ⟦task:<id>⟧ marker（连同追加式分隔
-///    空白），受影响消息的 content_hash 按原文明文重算（OR IGNORE 防撞
-///    UNIQUE）。
-/// v12 迁移与旧版存档导入（import 后正文/锚点仍是行内形态）共用。
-/// 剥离行内 marker（连同追加式 marker 前的分隔空白），
-/// v12 迁移、存档导入归一化、旧版撤销快照回写共用。
-String stripMarkersWithSpacing(String text) => text.replaceAll(
-    RegExp(r' ?⟦task:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}⟧'),
-    '');
-
-Future<void> normalizeAnchorsToObjectLevel(DatabaseExecutor db) async {
-  // 1) note 锚点 → 章节锚点
-  final noteAnchors = await db.query('task_anchors',
-      where: "target_type = 'note'");
-  for (final a in noteAnchors) {
-    final noteRows = await db.query('notes',
-        columns: ['chapter_id'],
-        where: 'id = ?',
-        whereArgs: [a['target_id']],
-        limit: 1);
-    if (noteRows.isEmpty) {
-      // 悬挂锚点（目标笔记已不存在）：直接删行
-      await db.delete('task_anchors', where: 'id = ?', whereArgs: [a['id']]);
-      continue;
-    }
-    await db.update('task_anchors',
-        {'target_type': 'chapter', 'target_id': noteRows.first['chapter_id']},
-        where: 'id = ?', whereArgs: [a['id']]);
-  }
-
-  // 2) 同一对象多条锚点去重（保留最早 created_at，并列取 id 最小者）
-  final all = await db.query('task_anchors',
-      orderBy: 'created_at ASC, id ASC');
-  final kept = <String>{};
-  final dupeIds = <String>[];
-  for (final a in all) {
-    final key = '${a['task_id']}|${a['target_type']}|${a['target_id']}';
-    if (kept.add(key)) continue;
-    dupeIds.add(a['id'] as String);
-  }
-  for (final id in dupeIds) {
-    await db.delete('task_anchors', where: 'id = ?', whereArgs: [id]);
-  }
-
-  // 3) 剥离正文 marker（连同追加式 marker 前的分隔空白），消息哈希重算
-  final messages = await db.query('messages',
-      columns: ['id', 'package_name', 'title', 'body', 'posted_at'],
-      where: "body LIKE '%⟦task:%'");
-  for (final m in messages) {
-    final body = stripMarkersWithSpacing(m['body'] as String);
-    await db.rawUpdate(
-      'UPDATE OR IGNORE messages SET body = ?, content_hash = ? WHERE id = ?',
-      [
-        body,
-        computeContentHash(m['package_name'] as String, m['title'] as String,
-            body, (m['posted_at'] as num).toInt()),
-        m['id'],
-      ],
-    );
-  }
-  final notes = await db.query('notes',
-      columns: ['id', 'content'], where: "content LIKE '%⟦task:%'");
-  for (final n in notes) {
-    await db.update(
-        'notes',
-        {'content': stripMarkersWithSpacing(n['content'] as String)},
-        where: 'id = ?',
-        whereArgs: [n['id']]);
-  }
-}
-
-/// 批量入库的分块大小：SQLite 的绑定变量上限（老版本 999），留足余量。
-const int kMessageHashLookupChunk = 400;
-
-/// D01（2026-11-27，用户选定「非聊天来源 2 秒」）：非聊天来源的**近重复窗口**。
-///
-/// 同一 key（packageName + title + body + sender）在 ±[kMessageNearDupWindowMs]
-/// 内（**含边界**）只保留第一条 —— 天气/音乐这类来源会在 20ms~1.3s 内重复推送
-/// 同一内容，但每次 contentHash 不同（时间戳/计数变化），UNIQUE 拦不住。
-///
-/// 聊天来源**不适用**（同一句话连发两次是正常的），窗口只作用于
-/// !isChatSource(packageName, appName) 的行。
-const int kMessageNearDupWindowMs = 2000;
-
-/// 近重复比较用的内容 key（不含 postedAt）。
-///
-/// 用 U+001F 分隔（与近重复查询里的 char(31) 一致），避免正文含分隔符导致串味；
-/// sender 为 null 按空串处理（与 SQL 的 ifnull 保持一致）。
-String messageNearDupKey({
-  required String packageName,
-  required String title,
-  required String body,
-  String? sender,
-}) {
-  const sep = '\u001f';
-  return '$packageName$sep$title$sep$body$sep${sender ?? ''}';
-}
-
-/// 「按 contentHash 去重后批量插入」的事务内实现（O03，2026-10-21）。
-///
-/// 语义与**逐条**调用 [AppDatabase.insertMessageIfNew] 等价：
-/// - 批内同一个 contentHash 只留**第一条**（先到先得，与逐条 check-then-insert 一致）；
-/// - 库里已存在的 hash 跳过（不覆盖、不更新）；
-/// - 插入顺序 = 入参顺序（rowid 递增，保证与队列文件读取顺序一致）。
-///
-/// 拆成顶层函数（而不是直接写在 AppDatabase 里）是为了能用 sqflite_common_ffi
-/// 直接单测，不依赖 AppDatabase 单例与迁移链。调用方负责提供事务——
-/// [AppDatabase.insertMessagesIfNew] 就是 `db.transaction(...)` 包一层。
-///
-/// 返回实际新增条数（被跳过的不计）。
 Future<int> insertMessagesIfNewInto(
     DatabaseExecutor txn, List<Message> messages) async {
   if (messages.isEmpty) return 0;
@@ -664,7 +230,14 @@ class TaskDeletionSnapshot {
   final List<TaskAnchor> anchors;
   final List<TaskDeletionBodySnapshot> bodies;
 
-  const TaskDeletionSnapshot({required this.anchors, required this.bodies});
+  /// 删除时被级联清掉的依赖边（v18）：{'task_id','depends_on_task_id','created_at'}。
+  final List<Map<String, Object?>> dependencies;
+
+  const TaskDeletionSnapshot({
+    required this.anchors,
+    required this.bodies,
+    this.dependencies = const [],
+  });
 
   factory TaskDeletionSnapshot.fromJson(Map<String, dynamic> json) =>
       TaskDeletionSnapshot(
@@ -677,11 +250,16 @@ class TaskDeletionSnapshot {
             TaskDeletionBodySnapshot.fromJson(
                 (b as Map).cast<String, dynamic>()),
         ],
+        dependencies: [
+          for (final d in (json['dependencies'] as List?) ?? const [])
+            (d as Map).cast<String, Object?>(),
+        ],
       );
 
   Map<String, dynamic> toJson() => {
         'anchors': [for (final a in anchors) a.toJson()],
         'bodies': [for (final b in bodies) b.toJson()],
+        'dependencies': dependencies,
       };
 }
 
@@ -691,8 +269,8 @@ class AppDatabase {
   /// 列表默认上限（P3-8）：超出时调用方应提示「仅显示前 N 条」而不是静默截断。
   static const defaultMessageLimit = 500;
 
-  /// 库结构版本（A6/R03：v16 增回合检查点表）。测试可直接断言它被升到 16。
-  static const dbVersion = 16;
+  /// 库结构版本（2026-12：v19 增 tasks.remind_kind 定时提醒档位）。
+  static const dbVersion = 19;
 
   /// B46：撤销备份 TTL（与 UndoService 的 10 秒撤销窗口一致）。
   static const undoBackupTtl = Duration(seconds: 10);
@@ -910,6 +488,20 @@ class AppDatabase {
       // v16（R03-A6）：回合检查点表（崩溃/被杀后恢复在途回合）。
       await migrateToV16(db);
     }
+    if (oldVersion < 17) {
+      // v17（2026-12）：files.hidden —— 对话内上传的图片随对话存储、不进库。
+      await migrateToV17(db);
+    }
+    if (oldVersion < 18) {
+      // v18（2026-12）：父子任务（parent_id）→ 依赖任务（task_dependencies DAG）。
+      await migrateToV18(db);
+    }
+    if (oldVersion < 19) {
+      // v19（2026-12 用户定稿）：tasks.remind_kind —— 定时提醒档位
+      // （notification 普通通知 / sticky 常驻通知 / alarm 闹钟）。
+      // 存量任务默认 notification = 既有行为（到 startAt 一条普通通知）。
+      await migrateToV19(db);
+    }
   }
 
   /// 拆分系统折叠通知留下的存量消息：body 形如 "[5条]周辰羽: 。"、
@@ -1000,6 +592,8 @@ class AppDatabase {
     await migrateToV15(db);
     // v16 起初始建库直接带上回合检查点表（R03-A6）
     await migrateToV16(db);
+    // v18 起初始建库直接带上任务依赖表（父子任务 → 依赖任务）
+    await createTaskDependenciesTable(db);
   }
 
   /// v2 数据层建表（设计 §1.1 messages、§1.2 tasks、§1.3 笔记三级）。
@@ -1041,6 +635,7 @@ class AppDatabase {
         is_annual INTEGER NOT NULL DEFAULT 0,
         source_message_id TEXT,
         status TEXT NOT NULL DEFAULT 'active',
+        remind_kind TEXT NOT NULL DEFAULT 'notification',
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL,
         parent_id TEXT
@@ -1824,6 +1419,9 @@ class AppDatabase {
       if (old.endAt != task.endAt) changed['endAt'] = task.endAt;
       if (old.priority != task.priority) changed['priority'] = task.priority;
       if (old.status != task.status) changed['status'] = task.status;
+      if (old.remindKind != task.remindKind) {
+        changed['remindKind'] = task.remindKind;
+      }
       if (old.parentId != task.parentId) changed['parentId'] = task.parentId;
       for (final e in changed.entries) {
         await recordOp(
@@ -1949,29 +1547,123 @@ class AppDatabase {
     return rows.map(Task.fromRow).toList();
   }
 
-  /// 子任务（设计 §1.2：parent_id 仅一级）。
-  Future<List<Task>> getChildTasks(String parentId) async {
+  // ---- v18：任务依赖（task_dependencies，多对多 DAG，取代父子任务） ----
+  //
+  // 语义：task_id 依赖 depends_on_task_id —— 依赖项先完成，本任务才就绪。
+  // 旧 parent_id 列保留不删（兼容旧存档回放），v18 起代码不再读写。
+
+  /// 全部依赖边（task_id 依赖 depends_on_task_id），依赖关系图/进度统计用。
+  Future<List<(String, String)>> getTaskDependencyEdges() async {
     final db = await database;
-    final rows = await db.query('tasks',
-        where: 'parent_id = ?', whereArgs: [parentId], orderBy: 'start_at ASC');
+    final rows = await db.query('task_dependencies',
+        columns: ['task_id', 'depends_on_task_id']);
+    return [
+      for (final r in rows)
+        (r['task_id'] as String, r['depends_on_task_id'] as String),
+    ];
+  }
+
+  /// 本任务依赖的任务（需先完成），按开始时间升序。
+  Future<List<Task>> getTaskDependencies(String taskId) async {
+    final db = await database;
+    final rows = await db.rawQuery(
+        'SELECT t.* FROM tasks t JOIN task_dependencies d '
+        'ON t.id = d.depends_on_task_id WHERE d.task_id = ? '
+        'ORDER BY t.start_at IS NULL, t.start_at ASC',
+        [taskId]);
     return rows.map(Task.fromRow).toList();
   }
 
-  /// 全部父任务的直接子任务进度：parentId -> (done, total)（设计 §3，v2.3）。
-  Future<Map<String, (int, int)>> getSubtaskProgress() async {
+  /// 依赖本任务的任务（本任务完成后它们才就绪），按开始时间升序。
+  Future<List<Task>> getTaskDependents(String taskId) async {
     final db = await database;
-    final rows = await db.query('tasks',
-        columns: ['parent_id', 'status'], where: 'parent_id IS NOT NULL');
+    final rows = await db.rawQuery(
+        'SELECT t.* FROM tasks t JOIN task_dependencies d '
+        'ON t.id = d.task_id WHERE d.depends_on_task_id = ? '
+        'ORDER BY t.start_at IS NULL, t.start_at ASC',
+        [taskId]);
+    return rows.map(Task.fromRow).toList();
+  }
+
+  /// 全部任务的依赖进度：taskId -> (已完成依赖数, 依赖总数)（行尾徽标用，
+  /// 取代 v2.3 的子任务进度）。
+  Future<Map<String, (int, int)>> getDependencyProgress() async {
+    final db = await database;
+    final rows = await db.rawQuery(
+        'SELECT d.task_id AS task_id, t.status AS status '
+        'FROM task_dependencies d JOIN tasks t ON t.id = d.depends_on_task_id');
     final result = <String, (int, int)>{};
     for (final r in rows) {
-      final p = r['parent_id'] as String;
-      final cur = result[p] ?? (0, 0);
-      result[p] = (
+      final id = r['task_id'] as String;
+      final cur = result[id] ?? (0, 0);
+      result[id] = (
         cur.$1 + (r['status'] == TaskStatus.done ? 1 : 0),
         cur.$2 + 1,
       );
     }
     return result;
+  }
+
+  /// 沿「依赖方向」从 [from] 出发可达 [target] 则存在路径（环检测用）。
+  Future<bool> _dependencyPathExists(String from, String target) async {
+    final db = await database;
+    final visited = <String>{from};
+    var frontier = [from];
+    while (frontier.isNotEmpty) {
+      final placeholders = List.filled(frontier.length, '?').join(',');
+      final rows = await db.query('task_dependencies',
+          columns: ['depends_on_task_id'],
+          where: 'task_id IN ($placeholders)',
+          whereArgs: frontier);
+      final next = <String>[];
+      for (final r in rows) {
+        final id = r['depends_on_task_id'] as String;
+        if (id == target) return true;
+        if (visited.add(id)) next.add(id);
+      }
+      frontier = next;
+    }
+    return false;
+  }
+
+  /// 加依赖边（[taskId] 依赖 [dependsOnId]）。
+  /// 自环、重复边、会形成依赖环时返回 false（不写库）。
+  Future<bool> addTaskDependency(String taskId, String dependsOnId,
+      {String actor = OpActor.user}) async {
+    if (taskId == dependsOnId) return false;
+    final db = await database;
+    final dup = await db.query('task_dependencies',
+        where: 'task_id = ? AND depends_on_task_id = ?',
+        whereArgs: [taskId, dependsOnId],
+        limit: 1);
+    if (dup.isNotEmpty) return false;
+    // 新边 taskId → dependsOnId 成环 ⟺ dependsOnId 已可达 taskId
+    if (await _dependencyPathExists(dependsOnId, taskId)) return false;
+    await db.insert('task_dependencies', {
+      'task_id': taskId,
+      'depends_on_task_id': dependsOnId,
+      'created_at': DateTime.now().millisecondsSinceEpoch,
+    });
+    await recordOp(
+        actor: actor,
+        target: taskDependencyTarget(taskId, dependsOnId),
+        kind: OpKind.orAdd,
+        payload: {'taskId': taskId, 'dependsOnTaskId': dependsOnId});
+    return true;
+  }
+
+  /// 删依赖边（不存在也静默成功）。
+  Future<void> removeTaskDependency(String taskId, String dependsOnId,
+      {String actor = OpActor.user}) async {
+    final db = await database;
+    await db.delete('task_dependencies',
+        where: 'task_id = ? AND depends_on_task_id = ?',
+        whereArgs: [taskId, dependsOnId]);
+    await recordOp(
+        actor: actor,
+        target: taskDependencyTarget(taskId, dependsOnId),
+        kind: OpKind.orRemove,
+        payload: {'taskId': taskId, 'dependsOnTaskId': dependsOnId});
   }
 
   Future<void> setTaskStatus(List<String> ids, String status,
@@ -1992,8 +1684,8 @@ class AppDatabase {
   }
 
   /// 删除任务：锚点行级联删除（对象级锚点不入正文，无需残迹化，
-  /// anchors-v2.md §2），再删任务行，同一事务；每任务落 tombstone op
-  /// （crdt.md §4.2）。
+  /// anchors-v2.md §2），依赖边（v18：两个方向）一并清除，再删任务行，
+  /// 同一事务；每任务落 tombstone op（crdt.md §4.2）。
   ///
   /// 需要可撤销的调用方：删除前先 [snapshotTaskDeletion]，撤销时
   /// [restoreTaskDeletionSnapshot] + 回插任务行。
@@ -2005,6 +1697,9 @@ class AppDatabase {
     await db.transaction((txn) async {
       await txn.delete('task_anchors',
           where: 'task_id IN ($placeholders)', whereArgs: ids);
+      await txn.delete('task_dependencies',
+          where: 'task_id IN ($placeholders) OR depends_on_task_id IN ($placeholders)',
+          whereArgs: [...ids, ...ids]);
       await txn.delete('tasks', where: 'id IN ($placeholders)', whereArgs: ids);
     });
     for (final id in ids) {
@@ -2018,7 +1713,8 @@ class AppDatabase {
     _rescheduleReminders();
   }
 
-  /// 删除任务前的锚点快照（撤销用）：[taskIds] 全部任务的锚点行。
+  /// 删除任务前的锚点 + 依赖边快照（撤销用）：[taskIds] 全部任务的锚点行，
+  /// 以及任一方向涉及这些任务的依赖边（v18）。
   /// v12 起锚点不入正文（anchors-v2.md §2），正文不受任务删除影响，
   /// bodies 恒为空；旧版撤销 payload 中的 bodies 仍由 restore 兼容处理
   /// （回写前剥离 marker）。
@@ -2033,13 +1729,27 @@ class AppDatabase {
           where: 'task_id = ?', whereArgs: [id], orderBy: 'created_at ASC');
       anchors.addAll(rows.map(_anchorFromRow));
     }
-    return TaskDeletionSnapshot(anchors: anchors, bodies: const []);
+    final dependencies = <Map<String, Object?>>[];
+    if (taskIds.isNotEmpty) {
+      final placeholders = List.filled(taskIds.length, '?').join(',');
+      final rows = await db.query('task_dependencies',
+          where:
+              'task_id IN ($placeholders) OR depends_on_task_id IN ($placeholders)',
+          whereArgs: [...taskIds, ...taskIds]);
+      dependencies.addAll(rows);
+    }
+    return TaskDeletionSnapshot(
+        anchors: anchors, bodies: const [], dependencies: dependencies);
   }
 
   /// 撤销删除：锚点行原样回插（任务行本身由调用方回插）。
   /// 旧版快照中的 bodies（含行内 marker 的正文）回写前剥离 marker。
   Future<void> restoreTaskDeletionSnapshot(TaskDeletionSnapshot snap) async {
-    if (snap.anchors.isEmpty && snap.bodies.isEmpty) return;
+    if (snap.anchors.isEmpty &&
+        snap.bodies.isEmpty &&
+        snap.dependencies.isEmpty) {
+      return;
+    }
     final db = await database;
     await db.transaction((txn) async {
       for (final b in snap.bodies) {
@@ -2079,6 +1789,12 @@ class AppDatabase {
       for (final a in snap.anchors) {
         await txn.insert('task_anchors', _anchorToRow(a),
             conflictAlgorithm: ConflictAlgorithm.replace);
+      }
+      // v18：依赖边整体回插（任务行已由调用方先回插；两端可能涉及未删任务，
+      // INSERT OR IGNORE 防与现存边主键冲突）。
+      for (final d in snap.dependencies) {
+        await txn.insert('task_dependencies', d,
+            conflictAlgorithm: ConflictAlgorithm.ignore);
       }
     });
   }
@@ -2260,29 +1976,38 @@ class AppDatabase {
   }
 
   /// 某个文件夹（v9，'' = 根目录）下的直接文件，按创建时间倒序。
+  /// v17：hidden 行（对话内上传的图片）不进库列表。
   Future<List<LibraryFile>> getFilesInFolder(String folder) async {
     final db = await database;
     final rows = await db.query('files',
-        where: 'folder = ?', whereArgs: [folder], orderBy: 'created_at DESC');
+        where: 'folder = ? AND hidden = 0',
+        whereArgs: [folder],
+        orderBy: 'created_at DESC');
     return rows.map(LibraryFile.fromRow).toList();
   }
 
   /// 某个文件夹及其全部后代文件夹下的文件（2026-11-01 文件夹整选用）。
+  /// v17：hidden 行（对话内上传的图片）不参与整选。
   Future<List<LibraryFile>> getFilesUnderFolder(String folder) async {
-    if (folder.isEmpty) return getFiles();
     final db = await database;
+    if (folder.isEmpty) {
+      final rows = await db.query('files',
+          where: 'hidden = 0', orderBy: 'created_at DESC');
+      return rows.map(LibraryFile.fromRow).toList();
+    }
     final rows = await db.query('files',
-        where: 'folder = ? OR folder LIKE ?',
+        where: '(folder = ? OR folder LIKE ?) AND hidden = 0',
         whereArgs: [folder, '$folder/%'],
         orderBy: 'created_at DESC');
     return rows.map(LibraryFile.fromRow).toList();
   }
 
   /// 全部非空文件夹路径（去重，按字典序；文件夹是虚拟的，由文件 folder 字段派生）。
+  /// v17：hidden 行不参与文件夹派生（防御：对话内图片 folder 恒为 ''）。
   Future<List<String>> getFileFolders() async {
     final db = await database;
     final rows = await db.rawQuery(
-        "SELECT DISTINCT folder FROM files WHERE folder != '' ORDER BY folder ASC");
+        "SELECT DISTINCT folder FROM files WHERE folder != '' AND hidden = 0 ORDER BY folder ASC");
     return [for (final r in rows) r['folder'] as String];
   }
 
@@ -2524,6 +2249,40 @@ class AppDatabase {
         {'draft_attachments': jsonEncode(current.map((e) => e.toJson()).toList())},
         where: 'id = ?', whereArgs: [id]);
     return current;
+  }
+
+  /// 对话引用的全部文件附件 id（聊天消息附件 + 草稿附件，去重）。
+  /// 删除对话**之前**收集，之后交给
+  /// [LibraryFileService.deleteUnreferencedHiddenFiles] 清理对话内图片（v17）。
+  Future<List<String>> conversationFileAttachmentIds(String id) async {
+    final db = await database;
+    final ids = <String>{};
+    void collect(String? raw) {
+      if (raw == null || raw.isEmpty || raw == '[]') return;
+      try {
+        for (final a in jsonDecode(raw) as List) {
+          if (a is Map && a['type'] == 'file' && a['id'] is String) {
+            ids.add(a['id'] as String);
+          }
+        }
+      } catch (_) {
+        // 单行解析失败不阻塞收集（保守：漏收只是少清理，不会误删）
+      }
+    }
+
+    final msgRows = await db.query('chat_messages',
+        columns: ['attachments'],
+        where: 'conversation_id = ?',
+        whereArgs: [id]);
+    for (final r in msgRows) {
+      collect(r['attachments'] as String?);
+    }
+    final convRows = await db.query('conversations',
+        columns: ['draft_attachments'], where: 'id = ?', whereArgs: [id]);
+    for (final r in convRows) {
+      collect(r['draft_attachments'] as String?);
+    }
+    return ids.toList();
   }
 
   /// 删除对话：chat_messages 级联删（应用层）；change_proposals 松耦合，

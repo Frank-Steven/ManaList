@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:uuid/uuid.dart';
 
 import '../../models/message.dart';
@@ -52,6 +53,15 @@ class ProposalService {
 
   static const _uuid = Uuid();
 
+  /// 提案状态任何变化（创建/审批/拒绝/撤销/重提/批量撤销/删除对话归属变更）
+  /// 都 +1（2026-12 状态根治）：对话页托盘、对话列表角标、待确认区统一
+  /// 监听它刷新，不再依赖「自己操作完才 reload」的局部同步——那是
+  /// 「聊天页与对话列表提案状态不同步」的结构性根因。
+  final ValueNotifier<int> proposalsVersion = ValueNotifier(0);
+
+  /// 所有改动提案状态的写路径收尾都必须调用（见字段注释）。
+  void notifyProposalsChanged() => proposalsVersion.value++;
+
   /// 提案 id（去重键的落库形式，details §2.3）。
   static String proposalIdFor(String batchId, int blockIndex) =>
       '${batchId}_b$blockIndex';
@@ -104,6 +114,8 @@ class ProposalService {
           args: args,
           selectedMessageIds: selectedMessageIds,
         );
+        // triage 子提案直接落库（inbox_triage.dart），这里统一发变更通知
+        notifyProposalsChanged();
         return ReadToolResult(summary);
       }
       // 只读工具：无需审批，直接执行，结果由上层回注对话。
@@ -130,6 +142,7 @@ class ProposalService {
       createdAt: DateTime.now().millisecondsSinceEpoch,
     );
     await db.insertProposal(proposal);
+    notifyProposalsChanged();
     return ProposalCreated(proposal);
   }
 
@@ -150,6 +163,7 @@ class ProposalService {
           'startAt',
           'endAt',
           'priority',
+          'remindKind',
           'status'
         };
         final fields = <String, dynamic>{};
@@ -202,6 +216,11 @@ class ProposalService {
     TaskPriority.normal,
     TaskPriority.minor
   };
+  static const _taskRemindKinds = {
+    TaskRemindKind.notification,
+    TaskRemindKind.sticky,
+    TaskRemindKind.alarm
+  };
   static const _messagePriorities = {
     MessagePriority.red,
     MessagePriority.yellow,
@@ -243,16 +262,22 @@ class ProposalService {
         if (_optEnum(args, 'priority', _taskPriorities) != null) {
           return _optEnum(args, 'priority', _taskPriorities);
         }
+        if (_optEnum(args, 'remindKind', _taskRemindKinds) != null) {
+          return _optEnum(args, 'remindKind', _taskRemindKinds);
+        }
         if (_optDate(args, 'startAt') != null) return _optDate(args, 'startAt');
         if (_optDate(args, 'endAt') != null) return _optDate(args, 'endAt');
         if (args['kind'] == TaskKind.range && args['endAt'] == null) {
           return 'range 任务需要 endAt';
         }
-        final parentId = args['parentId'];
-        if (parentId != null &&
-            (parentId is! String ||
-                await db.getTaskById(parentId) == null)) {
-          return '父任务不存在: $parentId';
+        final dependsOn = args['dependsOn'];
+        if (dependsOn != null) {
+          if (dependsOn is! List) return 'dependsOn 必须是任务 id 列表';
+          for (final depId in dependsOn) {
+            if (depId is! String || await db.getTaskById(depId) == null) {
+              return '依赖任务不存在: $depId';
+            }
+          }
         }
         return null;
 
@@ -267,6 +292,7 @@ class ProposalService {
           'startAt',
           'endAt',
           'priority',
+          'remindKind',
           'status'
         };
         if (!args.keys.any(mutable.contains)) return '没有要修改的字段';
@@ -280,6 +306,9 @@ class ProposalService {
         }
         if (_optEnum(args, 'priority', _taskPriorities) != null) {
           return _optEnum(args, 'priority', _taskPriorities);
+        }
+        if (_optEnum(args, 'remindKind', _taskRemindKinds) != null) {
+          return _optEnum(args, 'remindKind', _taskRemindKinds);
         }
         if (_optEnum(args, 'status', {TaskStatus.active, TaskStatus.done}) !=
             null) {
@@ -372,6 +401,25 @@ class ProposalService {
         }
         return null;
 
+      case ToolNames.attachmentRead:
+        if (_reqString(args, 'id') != null) return _reqString(args, 'id');
+        final type = args['type'];
+        if (!{
+          ChatAttachmentType.note,
+          ChatAttachmentType.message,
+          ChatAttachmentType.file
+        }.contains(type)) {
+          return 'type 须为 note|message|file';
+        }
+        final id = args['id'] as String;
+        final exists = switch (type) {
+          ChatAttachmentType.note => await db.getNoteById(id) != null,
+          ChatAttachmentType.message => await db.getMessageById(id) != null,
+          _ => await db.getFileById(id) != null,
+        };
+        if (!exists) return '附件不存在或已被删除: $type/$id';
+        return null;
+
       case ToolNames.anchorCreate:
         final targetType = args['targetType'];
         if (!{
@@ -421,6 +469,9 @@ class ProposalService {
 
       case ToolNames.inboxTriage:
         return InboxTriage.validateScope(args);
+
+      case ToolNames.toolDescribe:
+        return _reqString(args, 'name');
 
       default:
         return '未知工具: $tool';

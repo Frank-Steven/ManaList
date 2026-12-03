@@ -28,7 +28,7 @@ class ChatStreamSegment {
   /// 工具块标题优先用它而不是工具名。
   String? summary;
 
-  /// 状态文本：执行中 / 待确认 / 已回注 / 未能理解，已跳过。
+  /// 状态文本：执行中 / 待确认 / [kToolStatusDone] / 未能理解，已跳过。
   String status = '执行中';
 
   /// 展开后的详情（自然语言描述 / 回注结果），不放裸 JSON。
@@ -54,6 +54,11 @@ class ChatStreamSegment {
 
 enum ChatStreamSegmentKind { text, thinking, tool }
 
+/// 工具段「成功完成」的状态文案（2026-12 用户定稿：「工具回注/已回注」
+/// 太术语化，直接说干了什么、做完了没有）。分组折叠判定与测试都认这个值，
+/// 全 App 唯一事实源，改动只动这里。
+const String kToolStatusDone = '已完成';
+
 /// 工具名 →（人类可读名, 图标）（2026-11-01 工具块去裸代码化）。
 /// 唯一事实源是 [ToolNames]，未知工具给通用兜底。
 (String, IconData) toolDisplay(String? tool) => switch (tool) {
@@ -68,6 +73,7 @@ enum ChatStreamSegmentKind { text, thinking, tool }
       ToolNames.anchorCreate => ('建立任务锚点', Icons.anchor_outlined),
       ToolNames.anchorRemove => ('移除锚点', Icons.link_off_outlined),
       ToolNames.librarySearch => ('搜索库内容', Icons.manage_search_outlined),
+      ToolNames.attachmentRead => ('读取附件', Icons.attachment_outlined),
       ToolNames.messageSetPriority => ('标记消息优先级', Icons.label_outline),
       ToolNames.inboxTriage => ('整理收件箱', Icons.move_to_inbox_outlined),
       _ => ('工具调用', Icons.build_outlined),

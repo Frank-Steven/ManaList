@@ -9,7 +9,7 @@ import 'streaming_blocks.dart';
 /// 在默认态合成一条自然语言摘要（如「完成 3 步 · 全部成功」），点开才逐步展开。
 ///
 /// 三条硬规则（与审批 HTML 一致，测试逐条钉住）：
-/// 1. **只有成功回注**（`status == '已回注'` 且未失败）才可折叠；
+/// 1. **只有成功回注**（`status == kToolStatusDone` 且未失败）才可折叠；
 /// 2. **待确认（pending）/ 失败 / 阻塞（执行中）不可折叠**，一律独立展示；
 ///    「破坏性审批」在本 App 里同样表现为待确认提案 ⇒ 天然落在独立分支；
 /// 3. 连续成功步数 < [kMinStepsToCollapseSuccess] 时不折叠（单步套折叠只是噪音）。
@@ -17,11 +17,11 @@ import 'streaming_blocks.dart';
 /// 折叠所需的最小连续成功步数。
 const int kMinStepsToCollapseSuccess = 2;
 
-/// 该工具段是否可以并入「成功聚合」：只认已回注且未失败。
+/// 该工具段是否可以并入「成功聚合」：只认已完成且未失败。
 bool isFoldableToolSuccess(ChatStreamSegment segment) =>
     segment.kind == ChatStreamSegmentKind.tool &&
         !segment.failed &&
-        segment.status == '已回注';
+        segment.status == kToolStatusDone;
 
 /// 流式渲染的一项：要么是折叠组，要么原样渲染单段。
 sealed class ToolRunItem {

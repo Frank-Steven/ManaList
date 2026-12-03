@@ -28,7 +28,7 @@ class ExpandableHeader extends StatelessWidget {
 
   final String title;
 
-  /// 标题右侧的状态文案（如「已思考 12s」「已回注」）；null 不显示。
+  /// 标题右侧的状态文案（如「已思考 12s」「已完成」）；null 不显示。
   final String? status;
   final Color? statusColor;
 

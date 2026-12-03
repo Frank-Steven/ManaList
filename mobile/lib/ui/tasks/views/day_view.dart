@@ -674,7 +674,8 @@ class _DayLayout {
 
     // 行区纵向几何（laneY / 夹紧）在行分配完成后再算 —— 行数决定总高。
 
-    // 先按开始时间给「非子任务」分配行；子任务跟随父任务的 y（父子同线）。
+    // 先按开始时间分配行（旧「子任务跟随父任务同线」逻辑保留但 v18 起
+    // parent_id 恒 null，不再触发；详见 task.dart 的 parentId 注释）。
     final rowsByTask = <String, int>{};
     final spans = <String, (double, double)>{};
     final x1ByTask = <String, double>{};

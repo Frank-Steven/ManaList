@@ -8,6 +8,7 @@ import '../assistant/attachment_pick_controller.dart';
 import '../assistant/send_to_assistant.dart';
 import '../messages/message_widgets.dart'
     show SelectionAction, SelectionActionBar;
+import '../shared/app_tokens.dart';
 import '../shared/linked_tasks_section.dart';
 import 'note_editor_page.dart';
 import 'notes_page.dart';
@@ -199,7 +200,8 @@ class _ChaptersPageState extends State<ChaptersPage> {
                       ],
                     ],
                   ),
-                  trailing: PopupMenuButton<String>(
+                  // ux-improvements §3：尾端菜单视觉右缘对齐 kEdgeMargin
+                  trailing: AppEdge.trailing(PopupMenuButton<String>(
                     onSelected: (action) => switch (action) {
                       'rename' => _renameChapter(chapter),
                       _ => _deleteChapter(chapter),
@@ -208,7 +210,7 @@ class _ChaptersPageState extends State<ChaptersPage> {
                       PopupMenuItem(value: 'rename', child: Text('重命名')),
                       PopupMenuItem(value: 'delete', child: Text('删除')),
                     ],
-                  ),
+                  )),
                   onTap: () => _openNotes(chapter),
                 );
               },
@@ -480,12 +482,13 @@ class _NotesListPageState extends State<NotesListPage> {
                   ),
                   trailing: _selecting || widget.pickMode
                       ? null
-                      : PopupMenuButton<String>(
+                      // ux-improvements §3：尾端菜单视觉右缘对齐 kEdgeMargin
+                      : AppEdge.trailing(PopupMenuButton<String>(
                           onSelected: (_) => _deleteNote(note),
                           itemBuilder: (_) => const [
                             PopupMenuItem(value: 'delete', child: Text('删除')),
                           ],
-                        ),
+                        )),
                   onTap: () {
                     if (widget.pickMode || _selecting) {
                       _toggleSelect(note);

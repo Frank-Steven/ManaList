@@ -10,8 +10,11 @@ import 'files_page.dart';
 ///
 /// ui-structure §3/§6.1 收编后：整屏唯一 AppBar 由本页持有（标题「库」，
 /// TabBar 收进 AppBar.bottom），三个分区页不再带 AppBar；分区级操作上收
-/// （消息分区的归档箱进 AppBar actions，按分区分显隐）；领域主创建统一为
-/// 本页 FAB，语义随分区切换（笔记=新建笔记本、消息=手动添加、文件=导入）。
+/// 进 AppBar actions，按分区分显隐。
+/// 2026-12（用户定稿）：笔记/文件分区的主创建回到**右下角悬浮按钮**
+/// （新建笔记本 / 导入文件，FAB 由分区页自渲染），AppBar 不再放这两个入口，
+/// 分区内的同功能按钮（面包屑「导入文件」等）一并移除；
+/// 消息分区保留「手动添加 / 已归档」两个 action。
 /// 当前分区与 [AppUiState.librarySection] 双向同步，别处（如 AI 横幅）
 /// 可通过 AppUiState.openLibrary 定位分区。
 class LibraryPage extends StatefulWidget {
@@ -28,10 +31,6 @@ class LibraryPageState extends State<LibraryPage>
   final _notesKey = GlobalKey<NotesPageState>();
   final _messagesKey = GlobalKey<MessagesPageState>();
   final _filesKey = GlobalKey<FilesPageState>();
-
-  /// 消息/文件分区处于多选态时隐藏 FAB（避免遮挡底部批量操作条）。
-  bool _messagesSelecting = false;
-  bool _filesSelecting = false;
 
   @override
   void initState() {
@@ -84,41 +83,25 @@ class LibraryPageState extends State<LibraryPage>
   Future<void> reloadMessages() async =>
       _messagesKey.currentState?.reload();
 
-  /// 领域主创建 FAB（ui-structure §4）：语义随分区切换。
-  Widget? _buildFab() {
-    if (_tab.index == AppUiState.librarySectionMessages &&
-        _messagesSelecting) {
-      return null;
-    }
-    if (_tab.index == AppUiState.librarySectionFiles && _filesSelecting) {
-      return null;
-    }
-    final (tooltip, icon, onPressed) = switch (_tab.index) {
-      AppUiState.librarySectionNotes => (
-          '新建笔记本',
-          Icons.add,
-          () => _notesKey.currentState?.createNotebook(),
-        ),
-      AppUiState.librarySectionMessages => (
-          '手动添加',
-          Icons.add,
-          () => _messagesKey.currentState?.addManually(),
-        ),
-      _ => (
-          '导入文件',
-          Icons.upload_file_outlined,
-          () => _filesKey.currentState?.importEntry(),
-        ),
+  /// 分区主操作（2026-12 用户定稿）：笔记/文件分区的主创建走分区页自带的
+  /// 右下角 FAB，AppBar 不再放；消息分区保留「手动添加 / 已归档」。
+  List<Widget> _buildActions() {
+    return switch (_tab.index) {
+      AppUiState.librarySectionMessages => [
+          IconButton(
+            tooltip: '手动添加',
+            icon: const Icon(Icons.add),
+            onPressed: () => _messagesKey.currentState?.addManually(),
+          ),
+          // 分区级操作上收（ui-structure §3）：归档箱仅消息分区显示。
+          IconButton(
+            tooltip: '已归档',
+            icon: const Icon(Icons.archive_outlined),
+            onPressed: () => _messagesKey.currentState?.openArchived(),
+          ),
+        ],
+      _ => const [],
     };
-    return FloatingActionButton(
-      // B44：库页/任务页/会话页的 FAB 可能同时存在于 HomeShell 页面栈中，
-      // 且它们之间没有共享元素转场需求 —— 显式 heroTag:null 避免「同一 Hero tag 多个」警告。
-      // （不设成各自字符串 tag：那会造成无意义的慢速 Hero 动画。）
-      heroTag: null,
-      tooltip: tooltip,
-      onPressed: onPressed,
-      child: Icon(icon),
-    );
   }
 
   @override
@@ -126,15 +109,7 @@ class LibraryPageState extends State<LibraryPage>
     return Scaffold(
       appBar: AppBar(
         title: const Text('库'),
-        actions: [
-          // 分区级操作上收（ui-structure §3）：归档箱仅消息分区显示。
-          if (_tab.index == AppUiState.librarySectionMessages)
-            IconButton(
-              tooltip: '已归档',
-              icon: const Icon(Icons.archive_outlined),
-              onPressed: () => _messagesKey.currentState?.openArchived(),
-            ),
-        ],
+        actions: _buildActions(),
         bottom: TabBar(
           controller: _tab,
           tabs: [
@@ -160,20 +135,11 @@ class LibraryPageState extends State<LibraryPage>
       body: TabBarView(
         controller: _tab,
         children: [
-          MessagesPage(
-            key: _messagesKey,
-            onSelectionChanged: (selecting) =>
-                setState(() => _messagesSelecting = selecting),
-          ),
+          MessagesPage(key: _messagesKey),
           NotesPage(key: _notesKey),
-          FilesPage(
-            key: _filesKey,
-            onSelectionChanged: (selecting) =>
-                setState(() => _filesSelecting = selecting),
-          ),
+          FilesPage(key: _filesKey),
         ],
       ),
-      floatingActionButton: _buildFab(),
     );
   }
 }

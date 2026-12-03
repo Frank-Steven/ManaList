@@ -13,7 +13,9 @@ export function createProviderForModel(model: ModelConfig): AIProvider {
       return new OpenAICompatProvider({
         baseUrl: model.baseUrl,
         model: model.model,
-        apiKey: model.apiKeyEnv ? process.env[model.apiKeyEnv] : undefined,
+        // v3.1：配置里的直连 key 优先，环境变量兜底
+        apiKey: model.apiKey ??
+          (model.apiKeyEnv ? process.env[model.apiKeyEnv] : undefined),
       });
     case "mock":
       return new MockProvider();

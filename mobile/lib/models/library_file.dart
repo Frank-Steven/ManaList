@@ -25,6 +25,12 @@ class LibraryFile {
 
   /// 所在文件夹路径（'' = 根目录），DB v9 起。
   final String folder;
+
+  /// 是否在库（文件分区/文件夹派生）中隐藏，DB v17 起。
+  /// 对话页单独上传的图片随对话存储（[hidden] = true）：不出现在库列表、
+  /// 不参与文件夹派生，其余机制（附件解析/预览/token 估算/存档导出）不变；
+  /// 不再被任何草稿或聊天消息引用时由服务层清理。
+  final bool hidden;
   final int createdAt;
 
   const LibraryFile({
@@ -35,6 +41,7 @@ class LibraryFile {
     required this.localPath,
     required this.source,
     this.folder = '',
+    this.hidden = false,
     required this.createdAt,
   });
 
@@ -46,6 +53,7 @@ class LibraryFile {
         localPath: row['local_path'] as String,
         source: row['source'] as String,
         folder: row['folder'] as String? ?? '',
+        hidden: ((row['hidden'] as num?) ?? 0) != 0,
         createdAt: (row['created_at'] as num).toInt(),
       );
 
@@ -57,6 +65,7 @@ class LibraryFile {
         'local_path': localPath,
         'source': source,
         'folder': folder,
+        'hidden': hidden ? 1 : 0,
         'created_at': createdAt,
       };
 
@@ -68,6 +77,7 @@ class LibraryFile {
     String? localPath,
     String? source,
     String? folder,
+    bool? hidden,
     int? createdAt,
   }) =>
       LibraryFile(
@@ -78,6 +88,7 @@ class LibraryFile {
         localPath: localPath ?? this.localPath,
         source: source ?? this.source,
         folder: folder ?? this.folder,
+        hidden: hidden ?? this.hidden,
         createdAt: createdAt ?? this.createdAt,
       );
 }

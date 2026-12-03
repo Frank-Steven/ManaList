@@ -12,6 +12,8 @@ import '../assistant/attachment_pick_controller.dart';
 import '../assistant/send_to_assistant.dart';
 import '../messages/message_widgets.dart' show SelectionAction, SelectionActionBar;
 import '../notes/notes_page.dart' show promptNameDialog;
+import '../shared/app_action_sheet.dart';
+import '../shared/app_tokens.dart';
 import '../shared/back_to_top.dart';
 import '../shared/linked_tasks_section.dart';
 import 'file_thumbnail.dart';
@@ -72,13 +74,9 @@ String libraryFileTypeLabel(LibraryFile file) {
 class FilesPage extends StatefulWidget {
   const FilesPage({
     super.key,
-    this.onSelectionChanged,
     this.pickMode = false,
     this.pickController,
   });
-
-  /// 多选态变化回调：库页容器用来在多选时隐藏 FAB（与消息分区一致）。
-  final ValueChanged<bool>? onSelectionChanged;
 
   /// 附件选择模式（2026-11-01）：复用本页的多选/文件夹导航，
   /// 选择状态写入 [pickController]（跨分区累积、跨文件夹不丢），
@@ -187,7 +185,6 @@ class FilesPageState extends State<FilesPage> {
           }
         }
       }
-      widget.onSelectionChanged?.call(_selecting);
     }
   }
 
@@ -197,7 +194,6 @@ class FilesPageState extends State<FilesPage> {
       // pick 模式：选择跨文件夹保留（存在控制器里）
       if (!widget.pickMode) _exitSelection(notify: false);
     });
-    if (!widget.pickMode) widget.onSelectionChanged?.call(false);
     // 必须重新拉取：否则 _view 仍是上一层数据，空文件夹可无限「进入」
     await reload();
   }
@@ -207,7 +203,6 @@ class FilesPageState extends State<FilesPage> {
       _folder = path;
       if (!widget.pickMode) _exitSelection(notify: false);
     });
-    if (!widget.pickMode) widget.onSelectionChanged?.call(false);
     await reload();
   }
 
@@ -266,7 +261,6 @@ class FilesPageState extends State<FilesPage> {
       if (!_selected.remove(f.id)) _selected.add(f.id);
       if (_selected.isEmpty && _selectedFolders.isEmpty) _selecting = false;
     });
-    widget.onSelectionChanged?.call(_selecting);
   }
 
   /// 文件长按 / 菜单「选择」：进入多选并选中该文件（2026-11-01）。
@@ -276,7 +270,6 @@ class FilesPageState extends State<FilesPage> {
       _selecting = true;
       _selected.add(f.id);
     });
-    widget.onSelectionChanged?.call(true);
   }
 
   /// 文件夹勾选态（0 无 / 1 部分 / 2 全部）：空文件夹看本体选择
@@ -303,7 +296,6 @@ class FilesPageState extends State<FilesPage> {
         _selected.addAll(files.map((f) => f.id));
       }
     });
-    widget.onSelectionChanged?.call(true);
   }
 
   void _toggleSelectFolder(String name) {
@@ -317,7 +309,6 @@ class FilesPageState extends State<FilesPage> {
           _selecting = false;
         }
       });
-      widget.onSelectionChanged?.call(_selecting);
       return;
     }
     final allSelected = files.every((f) => _selected.contains(f.id));
@@ -343,7 +334,6 @@ class FilesPageState extends State<FilesPage> {
         _selected.addAll(files.map((f) => f.id));
       }
     });
-    widget.onSelectionChanged?.call(_selecting);
   }
 
   void _exitSelection({bool notify = true}) {
@@ -356,7 +346,6 @@ class FilesPageState extends State<FilesPage> {
     _selecting = false;
     _selected.clear();
     _selectedFolders.clear();
-    if (notify) widget.onSelectionChanged?.call(false);
   }
 
   /// 当前选中的文件实体（本层视图 + 子文件夹整选带入，去重）。
@@ -560,29 +549,23 @@ class FilesPageState extends State<FilesPage> {
     }
   }
 
-  /// 库页 FAB「导入」入口（ui-structure §4：领域主创建统一 FAB）：
-  /// 原 AppBar 溢出菜单的两项导入降为小 sheet（L5）。
+  /// 导入入口（2026-12 用户定稿：主创建回到右下角 FAB —— 库页 AppBar 与
+  /// 面包屑行里的同功能「导入文件」按钮均已移除；弹层走统一封装，内容可滚动）。
   Future<void> importEntry() async {
-    final action = await showModalBottomSheet<String>(
-      context: context,
-      showDragHandle: true,
-      builder: (sheetContext) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: const Icon(Icons.insert_drive_file_outlined),
-              title: const Text('导入文件'),
-              onTap: () => Navigator.of(sheetContext).pop('files'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.image_outlined),
-              title: const Text('导入图片/截图'),
-              onTap: () => Navigator.of(sheetContext).pop('image'),
-            ),
-          ],
+    final action = await showAppActionSheet<String>(
+      context,
+      children: (sheetContext) => [
+        ListTile(
+          leading: const Icon(Icons.insert_drive_file_outlined),
+          title: const Text('导入文件'),
+          onTap: () => Navigator.of(sheetContext).pop('files'),
         ),
-      ),
+        ListTile(
+          leading: const Icon(Icons.image_outlined),
+          title: const Text('导入图片/截图'),
+          onTap: () => Navigator.of(sheetContext).pop('image'),
+        ),
+      ],
     );
     if (action == 'files') await _importFiles();
     if (action == 'image') await _importImage();
@@ -725,118 +708,100 @@ class FilesPageState extends State<FilesPage> {
     );
   }
 
+  /// 文件操作菜单（2026-12 ux-improvements §2：只在三点按钮触发；
+  /// 点击文件本体 = 直接打开。「打开」项随之从菜单移除）。
   void _showActions(LibraryFile file) {
-    showModalBottomSheet(
-      context: context,
-      showDragHandle: true,
-      builder: (sheetContext) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (!widget.pickMode)
-              ListTile(
-                leading: const Icon(Icons.check_circle_outline),
-                title: const Text('选择'),
-                subtitle: const Text('进入多选并选中该文件'),
-                onTap: () {
-                  Navigator.of(sheetContext).pop();
-                  _startFileSelection(file);
-                },
-              ),
-            ListTile(
-              leading: const Icon(Icons.open_in_new),
-              title: const Text('打开'),
-              onTap: () {
-                Navigator.of(sheetContext).pop();
-                _open(file);
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.download_outlined),
-              title: const Text('导出到下载目录'),
-              onTap: () {
-                Navigator.of(sheetContext).pop();
-                _export(file);
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.drive_file_move_outlined),
-              title: const Text('移动到文件夹'),
-              onTap: () async {
-                Navigator.of(sheetContext).pop();
-                final dest = await _pickMoveTarget();
-                if (dest == null) return;
-                await LibraryFileService.instance.moveToFolder([file.id], dest);
-                await reload();
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.drive_file_rename_outline),
-              title: const Text('重命名'),
-              onTap: () {
-                Navigator.of(sheetContext).pop();
-                _rename(file);
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.add_link),
-              title: const Text('关联任务'),
-              onTap: () {
-                Navigator.of(sheetContext).pop();
-                _showLinkedTasks(file);
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.delete_outline),
-              title: const Text('删除'),
-              onTap: () {
-                Navigator.of(sheetContext).pop();
-                _delete(file);
-              },
-            ),
-          ],
+    showAppActionSheet<void>(
+      context,
+      children: (sheetContext) => [
+        if (!widget.pickMode)
+          ListTile(
+            leading: const Icon(Icons.check_circle_outline),
+            title: const Text('选择'),
+            subtitle: const Text('进入多选并选中该文件'),
+            onTap: () {
+              Navigator.of(sheetContext).pop();
+              _startFileSelection(file);
+            },
+          ),
+        ListTile(
+          leading: const Icon(Icons.download_outlined),
+          title: const Text('导出到下载目录'),
+          onTap: () {
+            Navigator.of(sheetContext).pop();
+            _export(file);
+          },
         ),
-      ),
+        ListTile(
+          leading: const Icon(Icons.drive_file_move_outlined),
+          title: const Text('移动到文件夹'),
+          onTap: () async {
+            Navigator.of(sheetContext).pop();
+            final dest = await _pickMoveTarget();
+            if (dest == null) return;
+            await LibraryFileService.instance.moveToFolder([file.id], dest);
+            await reload();
+          },
+        ),
+        ListTile(
+          leading: const Icon(Icons.drive_file_rename_outline),
+          title: const Text('重命名'),
+          onTap: () {
+            Navigator.of(sheetContext).pop();
+            _rename(file);
+          },
+        ),
+        ListTile(
+          leading: const Icon(Icons.add_link),
+          title: const Text('关联任务'),
+          onTap: () {
+            Navigator.of(sheetContext).pop();
+            _showLinkedTasks(file);
+          },
+        ),
+        ListTile(
+          leading: const Icon(Icons.delete_outline),
+          title: const Text('删除'),
+          onTap: () {
+            Navigator.of(sheetContext).pop();
+            _delete(file);
+          },
+        ),
+      ],
     );
   }
 
   void _showFolderActions(String name) {
-    showModalBottomSheet(
-      context: context,
-      showDragHandle: true,
-      builder: (sheetContext) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: const Icon(Icons.check_circle_outline),
-              title: const Text('选择'),
-              subtitle: const Text('进入多选并选中其中全部文件'),
-              onTap: () {
-                Navigator.of(sheetContext).pop();
-                _startFolderSelection(name);
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.drive_file_rename_outline),
-              title: const Text('重命名文件夹'),
-              onTap: () {
-                Navigator.of(sheetContext).pop();
-                _renameFolder(name);
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.delete_outline),
-              title: const Text('删除文件夹'),
-              subtitle: const Text('其中的文件会移到上一级，不会被删除'),
-              onTap: () {
-                Navigator.of(sheetContext).pop();
-                _deleteFolder(name);
-              },
-            ),
-          ],
+    showAppActionSheet<void>(
+      context,
+      children: (sheetContext) => [
+        ListTile(
+          leading: const Icon(Icons.check_circle_outline),
+          title: const Text('选择'),
+          subtitle: const Text('进入多选并选中其中全部文件'),
+          onTap: () {
+            Navigator.of(sheetContext).pop();
+            _startFolderSelection(name);
+          },
         ),
-      ),
+        ListTile(
+          leading: const Icon(Icons.drive_file_rename_outline),
+          title: const Text('重命名文件夹'),
+          onTap: () {
+            Navigator.of(sheetContext).pop();
+            _renameFolder(name);
+          },
+        ),
+        ListTile(
+          leading: const Icon(Icons.delete_outline),
+          title: const Text('删除文件夹'),
+          subtitle: const Text('其中的文件会移到上一级，不会被删除'),
+          onTap: () {
+            Navigator.of(sheetContext).pop();
+            _deleteFolder(name);
+          },
+        ),
+      ],
     );
   }
 
@@ -905,11 +870,6 @@ class FilesPageState extends State<FilesPage> {
             tooltip: '新建文件夹',
             icon: const Icon(Icons.create_new_folder_outlined),
             onPressed: _createFolder,
-          ),
-          IconButton(
-            tooltip: '导入文件',
-            icon: const Icon(Icons.upload_file_outlined),
-            onPressed: importEntry,
           ),
         ],
       ),
@@ -1058,9 +1018,9 @@ class FilesPageState extends State<FilesPage> {
               icon: const Icon(Icons.chevron_right),
               onPressed: () => _enterFolder(name),
             )
-          : IconButton(
+          : AppEdge.trailingIconButton(
               tooltip: '更多',
-              icon: const Icon(Icons.more_vert),
+              icon: Icons.more_vert,
               onPressed: () => _showFolderActions(name),
             ),
       onTap: () =>
@@ -1087,16 +1047,17 @@ class FilesPageState extends State<FilesPage> {
           overflow: TextOverflow.ellipsis),
       trailing: _selecting || pickUI
           ? null
-          : IconButton(
+          : AppEdge.trailingIconButton(
               tooltip: '更多',
-              icon: const Icon(Icons.more_vert),
+              icon: Icons.more_vert,
               onPressed: () => _showActions(file),
             ),
+      // ux-improvements §2：点击文件本体 = 打开预览；操作菜单只走三点按钮。
       onTap: () {
         if (_selecting || pickUI) {
           _toggleSelect(file);
         } else {
-          _showActions(file);
+          _open(file);
         }
       },
       onLongPress:
@@ -1107,12 +1068,16 @@ class FilesPageState extends State<FilesPage> {
   /// 卡片模式（grid）：文件夹大卡 + 文件缩略图卡，点击行为与列表一致。
   Widget _buildGrid({ScrollController? scrollController}) {
     final itemCount = _view.folders.length + _view.files.length;
+    // ux-improvements §7：列数按宽度算（目标卡宽 ~160dp），
+    // 横屏/宽屏不再死守竖屏 3 列。
+    final crossAxisCount =
+        (MediaQuery.sizeOf(context).width / 160).floor().clamp(3, 8);
     return GridView.builder(
       controller: scrollController,
       physics: const AlwaysScrollableScrollPhysics(),
       padding: const EdgeInsets.all(12),
-      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: 3,
+      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+        crossAxisCount: crossAxisCount,
         mainAxisSpacing: 8,
         crossAxisSpacing: 8,
         childAspectRatio: 0.82,
@@ -1227,11 +1192,12 @@ class FilesPageState extends State<FilesPage> {
             )
           : null,
       child: InkWell(
+        // ux-improvements §2：卡片与列表一致——点击 = 打开预览。
         onTap: () {
           if (_selecting || pickUI) {
             _toggleSelect(file);
           } else {
-            _showActions(file);
+            _open(file);
           }
         },
         onLongPress:
@@ -1261,10 +1227,23 @@ class FilesPageState extends State<FilesPage> {
             ),
             Padding(
               padding: const EdgeInsets.fromLTRB(8, 6, 8, 2),
-              child: Text(file.name,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontSize: 12.5)),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(file.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 12.5)),
+                  ),
+                  // 卡片点击 = 打开预览（§2），菜单入口与文件夹卡同款放名称行尾
+                  if (!(_selecting || pickUI))
+                    GestureDetector(
+                      onTap: () => _showActions(file),
+                      child: Icon(Icons.more_vert,
+                          size: 16, color: cs.onSurfaceVariant),
+                    ),
+                ],
+              ),
             ),
             Padding(
               padding: const EdgeInsets.fromLTRB(8, 0, 8, 6),
@@ -1287,6 +1266,15 @@ class FilesPageState extends State<FilesPage> {
     // 原 AppBar 里的导入进度指示降级为内容顶部进度条。
     final itemCount = _view.folders.length + _view.files.length;
     return Scaffold(
+      // 2026-12（用户定稿）：文件上传的唯一入口 = 右下角 FAB
+      // （库页 AppBar 与面包屑的同功能按钮已移除）；pick 模式不渲染。
+      floatingActionButton: widget.pickMode
+          ? null
+          : FloatingActionButton(
+              tooltip: '导入文件',
+              onPressed: importEntry,
+              child: const Icon(Icons.upload_file_outlined),
+            ),
       body: Column(
         children: [
           if (_importing) const LinearProgressIndicator(minHeight: 2),

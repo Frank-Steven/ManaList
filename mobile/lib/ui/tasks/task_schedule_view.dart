@@ -5,6 +5,7 @@ import '../../services/database.dart';
 import '../../services/task_scale.dart';
 import '../../services/undo_service.dart';
 import '../messages/message_widgets.dart';
+import '../shared/app_tokens.dart';
 import 'task_detail_panel.dart';
 import 'task_editor.dart';
 import 'task_tile.dart';
@@ -21,7 +22,7 @@ import '../shared/skeleton_list.dart';
 /// v3 阶段 4 变更：
 /// - 粒度不再由本组件内的段选器控制，改由 [granularity] 构造参数下发
 ///   （任务页顶部「列表/日/月/年/年度」切换）；
-/// - 详情面板跳父/子任务需要跨粒度时经 [onSwitchGranularity] 回调请求
+/// - 详情面板跳依赖/被依赖任务需要跨粒度时经 [onSwitchGranularity] 回调请求
 ///   宿主（任务页）切换视图模式。
 ///
 /// ui-structure §3/§6.2 收编：本视图不持有 AppBar（由任务页容器统一持有）；
@@ -413,13 +414,15 @@ class TaskScheduleViewState extends State<TaskScheduleView>
     final ne =
         (ce == null ? endMs : (endMs > ce ? endMs : ce)) + span;
     final db = AppDatabase.instance;
-    // active 为主，done 淡色/划线展示；archived 不显示。
+    // active 为主，done 淡色/划线展示；2026-12（用户定稿）：archived 也进缓存——
+    // 图形区不画（_filterByScales 排除），底部任务列表垫底显示（划线+「已归档」）。
     // getTasksOverlapping 无条件包含年度任务，这里按平移后的发生年过滤。
     final results = await Future.wait([
       db.getTasksOverlapping(ns, ne),
       db.getTasksOverlapping(ns, ne, status: TaskStatus.done),
+      db.getTasksOverlapping(ns, ne, status: TaskStatus.archived),
     ]);
-    final tasks = [...results[0], ...results[1]]
+    final tasks = [...results[0], ...results[1], ...results[2]]
         .where((t) => occurrenceOverlapping(t, ns, ne) != null);
     if (!mounted) return;
     setState(() {
@@ -466,15 +469,19 @@ class TaskScheduleViewState extends State<TaskScheduleView>
   List<Task> _filterByScales(String view) {
     final scales = scalesForView(view);
     return _cache.values
+        // 2026-12：已归档只进底部列表垫底，图形区不画任务条
         .where((t) =>
-              scales.contains(deriveTaskScale(t.startAt, t.endAt, kind: t.kind)))
+            t.status != TaskStatus.archived &&
+            scales.contains(deriveTaskScale(t.startAt, t.endAt, kind: t.kind)))
         .toList();
   }
 
   /// 底部任务列表板块（v2.4 §13 修订）：当前**可视时间范围**内、且尺度在
   /// 当前视图放行集合（scalesForView）内的全部任务，不再限定单一尺度。
   /// 2026-11-01：已完成任务也显示（原先 active-only 过滤，面板里看不到
-  /// 已完成项）；未完成的排前面、已完成的沉底，各自按开始时间排序。
+  /// 已完成项）；2026-12（用户定稿）：已归档也显示——未完成在前、已完成
+  /// 随后、已归档垫底（TaskTile 渲染为划线 + 「已归档」chip），
+  /// 各组内按开始时间排序。
   List<Task> get _bottomTasks {
     final viewName =
         const ['yearly', 'year', 'month', 'day'][widget.granularity];
@@ -488,10 +495,14 @@ class TaskScheduleViewState extends State<TaskScheduleView>
             occurrenceOverlapping(t, vs, ve) != null)
         .toList()
       ..sort((a, b) {
-        // 未完成在前、已完成沉底（TaskStatus 只有 active/done 两态）
-        final ad = a.status == TaskStatus.done ? 1 : 0;
-        final bd = b.status == TaskStatus.done ? 1 : 0;
-        if (ad != bd) return ad - bd;
+        // 组序：active = 0，done = 1，archived = 2（垫底）
+        int groupOf(Task t) => switch (t.status) {
+              TaskStatus.done => 1,
+              TaskStatus.archived => 2,
+              _ => 0,
+            };
+        final g = groupOf(a) - groupOf(b);
+        if (g != 0) return g;
         return a.startAt!.compareTo(b.startAt!);
       });
   }
@@ -509,13 +520,7 @@ class TaskScheduleViewState extends State<TaskScheduleView>
     if (result == null || !mounted) return;
     final db = AppDatabase.instance;
     if (result.deleted) {
-      // 删父任务前先把子任务升级为普通任务（parent_id 置空），
-      // 与删除合并为一个复合撤销（设计 §7）。
-      final children = await db.getChildTasks(task.id);
-      for (final c in children) {
-        await db.updateTask(c.copyWith(parentId: () => null));
-      }
-      // 删除前快照锚点行 + 受影响正文原文，撤销时整体复原。
+      // 删除前快照锚点行 + 依赖边（v18），撤销时整体复原。
       final snapshot = await db.snapshotTaskDeletion([task.id]);
       await db.deleteTasks([task.id]);
       UndoService.instance.register(
@@ -523,9 +528,6 @@ class TaskScheduleViewState extends State<TaskScheduleView>
         undo: () async {
           await db.insertTask(task);
           await db.restoreTaskDeletionSnapshot(snapshot);
-          for (final c in children) {
-            await db.updateTask(c);
-          }
         },
       );
       if (!mounted) return; // P3-5：删除后可能已离开页面
@@ -535,16 +537,11 @@ class TaskScheduleViewState extends State<TaskScheduleView>
       await reload();
       if (mounted) _showUndoSnack('已删除');
     } else if (result.task != null) {
-      if (result.parentExpanded != null) {
-        await db.updateTask(result.parentExpanded!);
-      }
       await db.updateTask(result.task!);
-      final parentBefore = result.parentBefore;
       UndoService.instance.register(
         label: '已保存',
         undo: () async {
           await db.updateTask(task);
-          if (parentBefore != null) await db.updateTask(parentBefore);
         },
       );
       _settleRevision++;
@@ -559,16 +556,11 @@ class TaskScheduleViewState extends State<TaskScheduleView>
     final task = result?.task;
     if (result == null || result.deleted || task == null || !mounted) return;
     final db = AppDatabase.instance;
-    if (result.parentExpanded != null) {
-      await db.updateTask(result.parentExpanded!);
-    }
     await db.insertTask(task);
-    final parentBefore = result.parentBefore;
     UndoService.instance.register(
       label: '已新建',
       undo: () async {
         await db.deleteTasks([task.id]);
-        if (parentBefore != null) await db.updateTask(parentBefore);
       },
     );
     _settleRevision++;
@@ -600,7 +592,7 @@ class TaskScheduleViewState extends State<TaskScheduleView>
         return reload();
       });
 
-  /// 详情面板中点父/子任务：按目标任务的尺度切换到能展示它的粒度并定位，
+  /// 详情面板中点依赖/被依赖任务：按目标任务的尺度切换到能展示它的粒度并定位，
   /// 选中并展示其详情。跨粒度时经 [TaskScheduleView.onSwitchGranularity]
   /// 请宿主换 mode（v3 阶段 4；年度尺度任务落到年度视图）。
   void _jumpToTask(Task t) {
@@ -917,6 +909,10 @@ class TaskScheduleViewState extends State<TaskScheduleView>
               onClose: () => setState(() => _detailMode = false),
               onEdit: () => _editTask(selected),
               onOpenTask: _jumpToTask,
+              onChanged: () async {
+                _settleRevision++; // 依赖边变更 → 图形 settle 过渡
+                await reload();
+              },
             ),
           ),
         ),
@@ -960,10 +956,14 @@ class TaskScheduleViewState extends State<TaskScheduleView>
                   itemCount: tasks.length,
                   itemBuilder: (context, i) {
                     final task = tasks[i];
+                    final isArchived = task.status == TaskStatus.archived;
                     return TaskTile(
                       key: _bottomRowKeys.putIfAbsent(
                           task.id, () => GlobalKey()),
                       task: task,
+                      // 2026-12：已归档垫底行渲染为划线 + 「已归档」chip，
+                      // 不显示完成勾选（TaskTile 内部处理）
+                      archived: isArchived,
                       selected: task.id == _selectedTask?.id,
                       onTap: () {
                         // 详情需要列表区空间：若当前收起则顺手动画展开
@@ -973,7 +973,8 @@ class TaskScheduleViewState extends State<TaskScheduleView>
                           _detailMode = true;
                         });
                       },
-                      onToggleDone: () => _toggleDone(task),
+                      onToggleDone:
+                          isArchived ? null : () => _toggleDone(task),
                       onShowSource: task.sourceMessageId == null
                           ? null
                           : () => _showSourceMessage(task.sourceMessageId!),
@@ -1037,7 +1038,10 @@ class TaskScheduleViewState extends State<TaskScheduleView>
         // 1 + 40 > 面板高 40，底部报 Bottom overflowed by 1.00 pixels
         height: _barCollapsedH - 1,
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(12, 6, 12, 2),
+          // ux-improvements §3：右缘统一 kEdgeMargin；时间范围贴右缘对齐——
+          // 旧写法 Spacer+Flexible 各占 1 份弹性空间，文本最长只能占剩余
+          // 宽度的一半，看起来就像「左对齐在一个固定位置」而非右对齐。
+          padding: const EdgeInsets.fromLTRB(kEdgeMargin, 6, kEdgeMargin, 2),
           child: Row(
             children: [
               Text('任务', style: Theme.of(context).textTheme.titleSmall),
@@ -1047,16 +1051,13 @@ class TaskScheduleViewState extends State<TaskScheduleView>
                       color: cs.onSurfaceVariant)),
               const Spacer(),
               if (range.isNotEmpty)
-                Flexible(
-                  child: Text(
-                    range,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context)
-                        .textTheme
-                        .bodySmall
-                        ?.copyWith(color: cs.onSurfaceVariant),
-                  ),
+                Text(
+                  range,
+                  maxLines: 1,
+                  style: Theme.of(context)
+                      .textTheme
+                      .bodySmall
+                      ?.copyWith(color: cs.onSurfaceVariant),
                 ),
             ],
           ),

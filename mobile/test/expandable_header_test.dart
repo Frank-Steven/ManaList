@@ -81,7 +81,7 @@ void main() {
       width: 220,
       child: ExpandableHeader(
         title: "这是一个非常非常长的展开行标题，用来确认它会被省略而不是撑破布局",
-        status: "已回注",
+        status: "已完成",
         expanded: false,
         onTap: () {},
       ),

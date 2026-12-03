@@ -23,8 +23,103 @@ AndroidScheduleMode scheduleModeFor({required bool exactAllowed}) =>
         ? AndroidScheduleMode.exactAllowWhileIdle
         : AndroidScheduleMode.inexactAllowWhileIdle;
 
+/// 「完成」动作 id：常驻/闹钟通知上的按钮，把任务置 done。
+const kReminderActionComplete = 'complete';
+
+/// 「关闭」动作 id：常驻/闹钟通知上的按钮，仅撤下通知。
+const kReminderActionDismiss = 'dismiss';
+
+/// 按提醒档位构造 Android 通知详情。纯函数，便于单测三档字段差异。
+///
+/// - notification：普通高优先级通知，可滑走；
+/// - sticky：ongoing 常驻，不可滑走，带「完成 / 关闭」动作；
+/// - alarm：最高优先级 + 闹钟类别 + 全屏 intent（[fullScreenIntentAllowed]
+///   为 false 时降级为 heads-up），ongoing 需手动关闭，带「完成 / 关闭」动作。
+/// 响铃 / 振动均走渠道默认，用户可在系统渠道设置里按档位分别调整
+/// （即「按系统设置及闹铃设置响铃或振动」）。
+AndroidNotificationDetails androidReminderDetailsFor(
+  String remindKind, {
+  bool fullScreenIntentAllowed = true,
+}) {
+  const actions = <AndroidNotificationAction>[
+    AndroidNotificationAction(kReminderActionComplete, '完成',
+        showsUserInterface: false),
+    AndroidNotificationAction(kReminderActionDismiss, '关闭',
+        showsUserInterface: false),
+  ];
+  switch (remindKind) {
+    case TaskRemindKind.sticky:
+      return const AndroidNotificationDetails(
+        ReminderService.stickyChannelId,
+        ReminderService.stickyChannelName,
+        channelDescription: ReminderService.stickyChannelDesc,
+        importance: Importance.high,
+        priority: Priority.high,
+        ongoing: true,
+        autoCancel: false,
+        actions: actions,
+      );
+    case TaskRemindKind.alarm:
+      return AndroidNotificationDetails(
+        ReminderService.alarmChannelId,
+        ReminderService.alarmChannelName,
+        channelDescription: ReminderService.alarmChannelDesc,
+        importance: Importance.max,
+        priority: Priority.max,
+        category: AndroidNotificationCategory.alarm,
+        fullScreenIntent: fullScreenIntentAllowed,
+        ongoing: true,
+        autoCancel: false,
+        actions: actions,
+      );
+    default:
+      return const AndroidNotificationDetails(
+        ReminderService.channelId,
+        ReminderService.channelName,
+        channelDescription: ReminderService.channelDesc,
+        importance: Importance.high,
+        priority: Priority.high,
+      );
+  }
+}
+
+/// 通知动作统一处理（前后台同一路径）：payload = taskId。
+/// - complete：任务仍 active 则置 done（走 [AppDatabase.updateTask]，顺带触发重排）；
+/// - dismiss：仅撤下该条通知；
+/// - 点通知正文（actionId 为空）：交给系统默认行为（拉起 App）。
+Future<void> handleReminderResponse(NotificationResponse response) async {
+  final actionId = response.actionId;
+  if (actionId == null || actionId.isEmpty) return;
+  final nid = response.id;
+  if (actionId == kReminderActionComplete) {
+    final taskId = response.payload;
+    if (taskId != null && taskId.isNotEmpty) {
+      final db = AppDatabase.instance;
+      final task = await db.getTaskById(taskId);
+      if (task != null && task.status == TaskStatus.active) {
+        await db.updateTask(task.copyWith(status: TaskStatus.done));
+      }
+    }
+  }
+  if (nid != null) {
+    await FlutterLocalNotificationsPlugin().cancel(nid);
+  }
+}
+
+/// 后台 isolate 入口（必须顶层 + vm:entry-point）。
+@pragma('vm:entry-point')
+Future<void> reminderBackgroundResponse(NotificationResponse response) =>
+    handleReminderResponse(response);
+
 /// 本地提醒调度（设计 §0，v2）：有 start_at 的 active 任务在 start_at 时刻
 /// 发一条本地通知（标题 = 任务名）。无时间任务不排。
+///
+/// 2026-12（用户定稿）：提醒分三档（TaskRemindKind，v19 落库 tasks.remind_kind）——
+/// - notification：普通通知（到点一条，可滑走；存量任务默认）；
+/// - sticky：常驻通知——ongoing 不可滑走，需手动点「完成」或「关闭」；
+/// - alarm：闹钟——全屏 intent + 按系统/渠道设置响铃或振动，ongoing 需手动
+///   关闭；全屏 intent 未授权时降级为最高优先级 heads-up。
+/// 「完成」把任务置 done（后台 isolate 直接落库），「关闭」仅撤通知。
 ///
 /// 任务增删改/完成/归档由 database.dart 的 tasks 写方法触发 [rescheduleAll]
 /// 全量重排；应用启动时也重排一次（main.dart）。
@@ -39,12 +134,22 @@ class ReminderService {
 
   static final ReminderService instance = ReminderService._();
 
-  static const _channelId = 'msgrepo_reminders';
-  static const _channelName = '任务提醒';
-  static const _channelDesc = '有开始时间的任务到点本地提醒';
+  static const channelId = 'msgrepo_reminders';
+  static const channelName = '任务提醒';
+  static const channelDesc = '有开始时间的任务到点本地提醒';
+  static const stickyChannelId = 'msgrepo_reminders_sticky';
+  static const stickyChannelName = '任务提醒（常驻）';
+  static const stickyChannelDesc = '常驻通知，需手动点完成或关闭';
+  static const alarmChannelId = 'msgrepo_reminders_alarm';
+  static const alarmChannelName = '任务闹钟';
+  static const alarmChannelDesc = '全屏闹钟提醒，需手动关闭';
 
   /// 已排上的任务提醒 id 列表（重排时只取消这些，避免波及别的通知）。
   static const _keyScheduledIds = 'reminder_scheduled_ids';
+
+  /// 全屏 intent 授权状态缓存（v17 插件只有请求接口没有查询接口；
+  /// 授权结果由编辑器在用户选「闹钟」档时请求并缓存到这里）。
+  static const _keyFullScreenIntent = 'reminder_full_screen_intent';
 
   final FlutterLocalNotificationsPlugin _plugin =
       FlutterLocalNotificationsPlugin();
@@ -56,6 +161,9 @@ class ReminderService {
 
   /// 最近一次重排失败的原因（null = 无错误）。
   String? _lastError;
+
+  /// 全屏 intent 授权状态（null = 尚未读取缓存）。
+  bool? _fullScreenIntentAllowed;
 
   bool get initialized => _initialized;
 
@@ -160,7 +268,32 @@ class ReminderService {
     const initSettings = InitializationSettings(
       android: AndroidInitializationSettings('@drawable/ic_notification'),
     );
-    await _plugin.initialize(initSettings);
+    await _plugin.initialize(
+      initSettings,
+      onDidReceiveNotificationResponse: handleReminderResponse,
+      onDidReceiveBackgroundNotificationResponse: reminderBackgroundResponse,
+    );
+
+    // 显式建三个档位渠道：渠道一旦建成属性归系统管，用户可在系统设置里
+    // 分别调整各档的响铃 / 振动（闹钟档的「按系统设置响铃或振动」即由此实现）。
+    await _android?.createNotificationChannel(const AndroidNotificationChannel(
+      channelId,
+      channelName,
+      description: channelDesc,
+      importance: Importance.high,
+    ));
+    await _android?.createNotificationChannel(const AndroidNotificationChannel(
+      stickyChannelId,
+      stickyChannelName,
+      description: stickyChannelDesc,
+      importance: Importance.high,
+    ));
+    await _android?.createNotificationChannel(const AndroidNotificationChannel(
+      alarmChannelId,
+      alarmChannelName,
+      description: alarmChannelDesc,
+      importance: Importance.max,
+    ));
 
     // Android 13+ 运行时通知权限
     await _android?.requestNotificationsPermission();
@@ -278,12 +411,20 @@ class ReminderService {
       return false;
     }
     final startAt = task.startAt!;
+    // 闹钟档的全屏 intent 需要 USE_FULL_SCREEN_INTENT 授权（Android 14+ 默认关），
+    // 未授权时降级为最高优先级 heads-up，提醒仍会响。
+    final fullScreenAllowed = task.remindKind == TaskRemindKind.alarm
+        ? await _canUseFullScreenIntent()
+        : true;
     await _plugin.zonedSchedule(
       nid,
       task.title,
       task.description?.isNotEmpty == true ? task.description : task.title,
       tz.TZDateTime.fromMillisecondsSinceEpoch(tz.local, startAt),
-      _details,
+      NotificationDetails(
+        android: androidReminderDetailsFor(task.remindKind,
+            fullScreenIntentAllowed: fullScreenAllowed),
+      ),
       androidScheduleMode: _scheduleMode,
       uiLocalNotificationDateInterpretation:
           UILocalNotificationDateInterpretation.absoluteTime,
@@ -354,13 +495,33 @@ class ReminderService {
     }
   }
 
-  NotificationDetails get _details => const NotificationDetails(
-        android: AndroidNotificationDetails(
-          _channelId,
-          _channelName,
-          channelDescription: _channelDesc,
-          importance: Importance.high,
-          priority: Priority.high,
-        ),
-      );
+  /// 请求全屏 intent 权限（Android 14+ 跳系统设置页；编辑器在用户选
+  /// 「闹钟」档时调用）。返回请求后的实际状态并缓存。
+  Future<bool> requestFullScreenIntent() async {
+    try {
+      final granted = await _android?.requestFullScreenIntentPermission();
+      final v = granted ?? true;
+      _fullScreenIntentAllowed = v;
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(_keyFullScreenIntent, v);
+      return v;
+    } catch (e) {
+      debugPrint('requestFullScreenIntentPermission 失败: $e');
+      return _fullScreenIntentAllowed ?? true;
+    }
+  }
+
+  /// 全屏 intent 是否可用：读缓存（默认 true——Android 14 之前默认授予；
+  /// 14+ 若用户拒绝，授权流程会把 false 写进缓存，这里据此降级 heads-up）。
+  Future<bool> _canUseFullScreenIntent() async {
+    final cached = _fullScreenIntentAllowed;
+    if (cached != null) return cached;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      _fullScreenIntentAllowed = prefs.getBool(_keyFullScreenIntent) ?? true;
+    } catch (_) {
+      _fullScreenIntentAllowed = true;
+    }
+    return _fullScreenIntentAllowed!;
+  }
 }

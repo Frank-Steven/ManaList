@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { parseDevicesList } from "./adb.js";
+import { parseDevicesList, serialArgs } from "./adb.js";
 
 /// B21 回归（2026-11-11）：adb 37.0.1 的 `adb devices -l` 用**空格**分隔列，
 /// 旧实现硬依赖 `line.includes("\tdevice")` → 有设备仍判 absent、reverse 不执行。
@@ -117,4 +117,11 @@ test("多个空格/混合空白分隔都能取到 serial", () => {
   const scan = parseDevicesList(out);
   assert.equal(scan.state, "ok");
   assert.equal(scan.devices[0].serial, "devX");
+});
+
+// ---- B45（2026-12-02）：多设备寻址 ----
+
+test("serialArgs：有 serial 时前置 -s，无 serial 原样透传", () => {
+  assert.deepEqual(serialArgs("devA", ["reverse", "--list"]), ["-s", "devA", "reverse", "--list"]);
+  assert.deepEqual(serialArgs(undefined, ["reverse", "--list"]), ["reverse", "--list"]);
 });

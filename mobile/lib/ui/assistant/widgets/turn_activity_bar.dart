@@ -26,9 +26,6 @@ String activityPrimaryText(TurnPhase phase) => switch (phase) {
 String? activitySecondaryText(int completedSteps) =>
     completedSteps > 0 ? "已完成 $completedSteps 步" : null;
 
-/// 待确认提案的静态文案（N 来自真实 pending 计数）。
-String activityPendingText(int pendingCount) => "等待你确认 $pendingCount 条提案";
-
 /// 该阶段是否处于「进行中」（done/error 之外）。
 bool activityIsBusy(TurnPhase phase) =>
     phase != TurnPhase.done && phase != TurnPhase.error;
@@ -87,7 +84,6 @@ class TurnActivityBar extends StatelessWidget {
     required this.phase,
     this.active = true,
     this.completedSteps = 0,
-    this.pendingCount = 0,
     this.onStop,
   });
 
@@ -101,17 +97,16 @@ class TurnActivityBar extends StatelessWidget {
   /// 本回合已完成的工具步数（真实计数，只增不减到回合结束）。
   final int completedSteps;
 
-  /// 当前已加载的 pending 提案条数（真实计数）。
-  final int pendingCount;
-
   final VoidCallback? onStop;
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     // B22：active && 阶段在进行中，才算「进行中」。
+    // 2026-12 ux-improvements §5.3：闲时「N 项待确认」移交 ProposalTray
+    // （可展开原地审批），本条只保留忙时进行态。
     final busy = active && activityIsBusy(phase);
-    if (!busy && pendingCount <= 0) return const SizedBox.shrink();
+    if (!busy) return const SizedBox.shrink();
 
     final secondary = busy ? activitySecondaryText(completedSteps) : null;
     return Container(
@@ -123,25 +118,17 @@ class TurnActivityBar extends StatelessWidget {
       padding: const EdgeInsets.fromLTRB(12, 4, 4, 4),
       child: Row(
         children: [
-          if (busy)
-            const Padding(
-              padding: EdgeInsets.only(right: 8),
-              child: ActivityPulseDot(),
-            )
-          else ...[
-            Icon(Icons.pending_outlined,
-                size: 16, color: cs.onSurfaceVariant),
-            const SizedBox(width: 8),
-          ],
+          const Padding(
+            padding: EdgeInsets.only(right: 8),
+            child: ActivityPulseDot(),
+          ),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,
               children: [
                 Text(
-                  busy
-                      ? activityPrimaryText(phase)
-                      : activityPendingText(pendingCount),
+                  activityPrimaryText(phase),
                   style: TextStyle(
                     fontSize: 13,
                     color: cs.onSurface,

@@ -1,5 +1,8 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 
+import '../../../models/library_file.dart';
 import '../../../services/assistant/models.dart';
 import 'attachment_cards.dart';
 
@@ -144,6 +147,14 @@ class _ChatInputBarState extends State<ChatInputBar> {
   Widget _buildDraftChip(ChatAttachment a, ColorScheme cs) {
     final meta = widget.metaOf(a);
     final file = meta?.file;
+    // 2026-12（用户定稿）：图片附件直接渲染缩略图，不再写文件名；
+    // 点按全屏预览，右上角小圆钮移除（与消息流缩略图同一形态）。
+    if (isPreviewableImage(meta) && file != null) {
+      return _ImageDraftThumb(
+        file: file,
+        onRemove: () => widget.onRemoveAttachment(a),
+      );
+    }
     return InputChip(
       // B32 补丁：失效的草稿附件不能再显示成通用「文件」，与卡片共用同一判定。
       avatar: Icon(attachmentTitleIcon(meta), size: 16),
@@ -190,8 +201,6 @@ class _ChatInputBarState extends State<ChatInputBar> {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final hasImageDraft =
-        widget.attachments.any((a) => isPreviewableImage(widget.metaOf(a)));
     return SafeArea(
       top: false,
       child: Padding(
@@ -212,7 +221,9 @@ class _ChatInputBarState extends State<ChatInputBar> {
                       border: Border.all(color: cs.outlineVariant),
                     ),
                     child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.end,
+                      // 2026-12（用户反馈）：附件/相册图标在胶囊内**竖直居中**，
+                      // 不再贴底（多行输入时图标随胶囊高度居中，单行时与文字行对齐）。
+                      crossAxisAlignment: CrossAxisAlignment.center,
                       children: [
                         IconButton(
                           tooltip: '添加附件（笔记/消息/文件）',
@@ -236,10 +247,10 @@ class _ChatInputBarState extends State<ChatInputBar> {
                             minLines: 1,
                             maxLines: 4,
                             decoration: InputDecoration(
-                              // F03：有截图草稿时可留空直接发（默认指令见
-                              // chat_page.outgoingTextFor），否则维持原文案。
-                              hintText: hasImageDraft
-                                  ? '可留空：直接发送这些截图'
+                              // 2026-12：有附件草稿即可留空直接发（不再注入
+                              // 默认话语，见 chat_page.outgoingTextFor）。
+                              hintText: widget.attachments.isNotEmpty
+                                  ? '可留空：直接发送附件'
                                   : '和助理说点什么…', // F30：缩短hint避免折行
                               isDense: true,
                               border: InputBorder.none,
@@ -290,6 +301,72 @@ class _ChatInputBarState extends State<ChatInputBar> {
       icon: Icon(widget.busy ? Icons.stop : Icons.send, size: 20),
       onPressed:
           widget.busy ? widget.onCancel : (overBudget ? null : widget.onSend),
+    );
+  }
+}
+
+/// 图片草稿附件的缩略图（2026-12，取代文件名 chip）：
+/// 40dp 圆角直渲，点按全屏预览（与附件卡片共用 showImagePreview），
+/// 右上角小圆钮移除（替代原 chip 的删除叉）。
+class _ImageDraftThumb extends StatelessWidget {
+  final LibraryFile file;
+  final VoidCallback onRemove;
+
+  const _ImageDraftThumb({required this.file, required this.onRemove});
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 2),
+      child: SizedBox(
+        width: 40,
+        height: 40,
+        child: Stack(
+          children: [
+            Positioned.fill(
+              child: GestureDetector(
+                onTap: () => showImagePreview(context, file),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(8),
+                  child: Container(
+                    color: cs.surfaceContainerHigh,
+                    child: Image.file(
+                      File(file.localPath),
+                      fit: BoxFit.cover,
+                      // 缩略图不需要原图全分辨率，限制解码尺寸省内存
+                      cacheWidth: 96,
+                      cacheHeight: 96,
+                      errorBuilder: (_, __, ___) => Icon(
+                          Icons.broken_image_outlined,
+                          size: 20,
+                          color: cs.onSurfaceVariant),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            Positioned(
+              right: 1,
+              top: 1,
+              child: GestureDetector(
+                onTap: onRemove,
+                child: Container(
+                  width: 16,
+                  height: 16,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: cs.surface.withValues(alpha: 0.9),
+                    border: Border.all(color: cs.outlineVariant),
+                  ),
+                  child: Icon(Icons.close,
+                      size: 11, color: cs.onSurfaceVariant),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

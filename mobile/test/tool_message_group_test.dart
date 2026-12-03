@@ -131,7 +131,7 @@ void main() {
         (tester) async {
       var toggles = 0;
       await tester.pumpWidget(wrap(ToolStepsGroup(
-        steps: [seg("已回注"), seg("已回注")],
+        steps: [seg("已完成"), seg("已完成")],
         expanded: false,
         onToggleGroup: () => toggles++,
         onStepToggle: (_) {},
@@ -146,7 +146,7 @@ void main() {
 
     testWidgets("expanded=true 时直接显示全部步骤", (tester) async {
       await tester.pumpWidget(wrap(ToolStepsGroup(
-        steps: [seg("已回注"), seg("已回注"), seg("已回注")],
+        steps: [seg("已完成"), seg("已完成"), seg("已完成")],
         expanded: true,
         onToggleGroup: () {},
         onStepToggle: (_) {},
@@ -158,12 +158,12 @@ void main() {
     testWidgets("自定义 headerKey 可点击（多组同屏不冲突）", (tester) async {
       await tester.pumpWidget(wrap(Column(children: [
         ToolStepsGroup(
-          steps: [seg("已回注"), seg("已回注")],
+          steps: [seg("已完成"), seg("已完成")],
           headerKey: const ValueKey("g1-header"),
           onStepToggle: (_) {},
         ),
         ToolStepsGroup(
-          steps: [seg("已回注"), seg("已回注")],
+          steps: [seg("已完成"), seg("已完成")],
           headerKey: const ValueKey("g2-header"),
           onStepToggle: (_) {},
         ),

@@ -2,10 +2,12 @@ import path from "node:path";
 import { DESKTOP_ROOT } from "./registry.js";
 import { loadOrCreatePairing, PairingManager } from "./auth.js";
 import { createServer } from "./server.js";
-import { loadConfig } from "./config.js";
+import { loadConfig, saveUserConfig } from "./config.js";
 import { ModelManager } from "./models.js";
 
 const DATA_DIR = path.join(DESKTOP_ROOT, "data");
+// v3.1：管理接口的模型变更持久化到 config/local.json（0600，git 忽略）
+const USER_CONFIG = path.join(DESKTOP_ROOT, "config", "local.json");
 
 async function main(): Promise<void> {
   const cmd = process.argv[2] ?? "start";
@@ -23,7 +25,11 @@ async function main(): Promise<void> {
   }
 
   const cfg = loadConfig();
-  const models = new ModelManager(() => loadConfig());
+  const models = new ModelManager(
+    () => loadConfig(),
+    3000,
+    (changed) => saveUserConfig(USER_CONFIG, changed),
+  );
   const pairing = new PairingManager(DATA_DIR);
   const server = createServer({
     host: cfg.host,
@@ -33,6 +39,7 @@ async function main(): Promise<void> {
   });
   server.listen(cfg.port, cfg.host, () => {
     console.log(`LinkModel desktop 已启动: http://${cfg.host}:${cfg.port}`);
+    console.log(`管理界面: http://${cfg.host}:${cfg.port}/?token=${pairing.token}`);
     console.log(
       `模型：${models.models.map((m) => `${m.id}(${m.provider})`).join(", ")}；默认 ${models.defaultModelId}`,
     );

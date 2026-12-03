@@ -340,19 +340,20 @@ void main() {
     });
   });
 
-  // ---- B09：详情面板点父/子任务 → 页签值必须换算成 PageView 页码（非恒等映射） ----
+  // ---- B09：详情面板点依赖任务 → 页签值必须换算成 PageView 页码（非恒等映射） ----
   //
   // _tabOrder = [9, 0, 1, 2, 3, 4, 5, 6, 7, 8]（"全部"排第一，其余按下标）：
   // 「已完成」页签值 7 对应 PageView 页码 8；修复前直接把页签值当页码跳，
-  // 会停在页码 7 = 页签 6「不定时」，用户看不到刚点的子任务。
-  testWidgets('B09：详情面板点子任务 → 落到「已完成」页（页码 8），不是「不定时」页（页码 7）',
+  // 会停在页码 7 = 页签 6「不定时」，用户看不到刚点的依赖任务。
+  // （v18：父/子任务改为依赖任务，跳转链路不变。）
+  testWidgets('B09：详情面板点依赖任务 → 落到「已完成」页（页码 8），不是「不定时」页（页码 7）',
       (tester) async {
     await tester.runAsync(() async {
       final db = await setupDb();
-      // 父任务：不定时 active（页签 6，页码 7）；子任务：不定时 done（页签 7，页码 8）
+      // 主任务：不定时 active（页签 6，页码 7）；依赖任务：不定时 done（页签 7，页码 8）
       await db.insert('tasks', {
         'id': 'p1',
-        'title': '父任务',
+        'title': '主任务',
         'kind': 'point',
         'priority': 'normal',
         'status': 'active',
@@ -361,28 +362,29 @@ void main() {
       });
       await db.insert('tasks', {
         'id': 'c1',
-        'title': '子任务',
+        'title': '依赖任务',
         'kind': 'point',
         'priority': 'normal',
         'status': 'done',
-        'parent_id': 'p1',
         'created_at': 1000,
         'updated_at': 1000,
       });
+      // v18：p1 依赖 c1（c1 先完成）
+      await appDb.addTaskDependency('p1', 'c1');
 
       final listKey = GlobalKey<TaskListViewState>();
       await tester.pumpWidget(
           MaterialApp(home: Scaffold(body: TaskListView(key: listKey))));
       await settle(tester);
 
-      // 点父任务行 → 进详情模式
-      await tester.tap(find.text('父任务'));
+      // 点主任务行 → 进详情模式
+      await tester.tap(find.text('主任务'));
       await settle(tester);
       expect(find.byType(TaskDetailPanel), findsOneWidget, reason: '已进入详情模式');
 
-      // 详情面板里点子任务 → _jumpToTask(子任务)
+      // 详情面板「依赖任务」区里点依赖任务行 → onOpenTask(依赖任务)
       await tester.tap(find.descendant(
-          of: find.byType(TaskDetailPanel), matching: find.text('子任务')));
+          of: find.byType(TaskDetailPanel), matching: find.text('依赖任务')));
       await settle(tester);
 
       expect(find.byType(TaskDetailPanel), findsNothing, reason: '跳转后退出详情模式');
@@ -394,10 +396,10 @@ void main() {
       expect(page, isNot(7),
           reason: '回归判据：修复前把页签值当页码跳，会停在页码 7');
 
-      // 内容级证据：页码 7 =「不定时」页（父任务所在），页码 8 =「已完成」页（子任务所在）
-      expect(find.text('子任务'), findsWidgets, reason: '已完成页应展示刚点的子任务行');
-      expect(find.text('父任务'), findsNothing,
-          reason: '父任务是 active 不定时任务，只会在「不定时」页出现；出现即说明跳错了页');
+      // 内容级证据：页码 7 =「不定时」页（主任务所在），页码 8 =「已完成」页（依赖任务所在）
+      expect(find.text('依赖任务'), findsWidgets, reason: '已完成页应展示刚点的依赖任务行');
+      expect(find.text('主任务'), findsNothing,
+          reason: '主任务是 active 不定时任务，只会在「不定时」页出现；出现即说明跳错了页');
 
       appDb.debugDetachDatabase();
       await db.close();

@@ -7,6 +7,7 @@ import '../../models/conversation.dart';
 import '../../services/ai_client.dart';
 import '../../services/assistant/assistant_client.dart';
 import '../../services/assistant/assistant_service.dart';
+import '../../services/assistant/proposal_service.dart';
 import '../../services/database.dart';
 import 'approvals_page.dart';
 import 'demo/assistant_components_demo_page.dart';
@@ -103,13 +104,39 @@ class ConversationsLoadResult {
   final String? defaultEndpointId;
 }
 
-/// 助理主 Tab（design-v3 §5.1 → assistant-v4-ui §2）：
+/// 助理对话列表（design-v3 §5.1 → assistant-v4-ui §2）：
 /// 对话列表（搜索/置顶/三态副标题/状态点/左滑手势），
-/// AppBar 一级入口：搜索、待确认区（角标）、模型配置。
+/// 一级入口：搜索、待确认区（角标）、模型配置。
 /// 2026-11-01 多 Agent 并行：在途回合的对话在列表里指示工作状态
 /// （阶段 + 呼吸圆点 + 秒数），回合由服务自持、跨页面存活。
+///
+/// 2026-12 ux-improvements §5.1：双形态——
+/// - [embedded] = false（默认）：整页（AppBar + FAB），供测试与独立 push；
+/// - [embedded] = true：作为助理主页（AssistantHomePage）的 Drawer 内容，
+///   无 Scaffold/AppBar/FAB，点选对话经 [onSelect] 回调给容器切换，
+///   「新建对话」经 [onNewConversation] 回调（不再自行 push 路由）。
 class ConversationsPage extends StatefulWidget {
-  const ConversationsPage({super.key});
+  const ConversationsPage({
+    super.key,
+    this.embedded = false,
+    this.onSelect,
+    this.onNewConversation,
+    this.onConversationDeleted,
+  });
+
+  /// 内嵌为 Drawer 内容（见类注释）。
+  final bool embedded;
+
+  /// 内嵌模式：选中某个对话（[scrollToMessageId] 为搜索命中定位）。
+  final void Function(Conversation conv, {String? scrollToMessageId})?
+      onSelect;
+
+  /// 内嵌模式：请求新建对话（由容器建内存草稿并切换）。
+  final VoidCallback? onNewConversation;
+
+  /// 某对话被删除后回调（2026-12，用户要求）：容器据此处理「被删对话正被
+  /// 打开」的情形——移除其打开状态并切到新对话；null = 仅刷新本列表。
+  final void Function(Conversation conv)? onConversationDeleted;
 
   @override
   State<ConversationsPage> createState() => ConversationsPageState();
@@ -156,17 +183,26 @@ class ConversationsPageState extends State<ConversationsPage> {
     super.initState();
     // 在途回合的开始/阶段变化/结束都会 bump turnsVersion
     AssistantService.instance.turnsVersion.addListener(_onTurnsChange);
+    // 2026-12 状态根治：提案状态全局通知——任何页面审批/拒绝/新提案后，
+    // 列表的「N 项待你审批」角标都要跟着变（原先只在本页操作后 reload）。
+    ProposalService.instance.proposalsVersion.addListener(_onProposalsChange);
     reload();
   }
 
   @override
   void dispose() {
     AssistantService.instance.turnsVersion.removeListener(_onTurnsChange);
+    ProposalService.instance.proposalsVersion
+        .removeListener(_onProposalsChange);
     _reloadSerial++; // 让在途请求失效
     _loadingTimer?.cancel();
     _ticker?.cancel();
     _searchCtrl.dispose();
     super.dispose();
+  }
+
+  void _onProposalsChange() {
+    if (mounted) reload();
   }
 
   void _onTurnsChange() {
@@ -274,7 +310,12 @@ class ConversationsPageState extends State<ConversationsPage> {
   // ---- 动作 ----
 
   Future<void> _newConversation() async {
-    final conv = await AssistantService.instance.createConversation();
+    // ux-improvements §5.2：内存草稿，首发才落库（不再留下空对话行）。
+    if (widget.embedded) {
+      widget.onNewConversation?.call();
+      return;
+    }
+    final conv = AssistantService.instance.newConversationDraft();
     if (!mounted) return;
     await Navigator.of(context).push(
       MaterialPageRoute(builder: (_) => ChatPage(conversation: conv)),
@@ -283,6 +324,10 @@ class ConversationsPageState extends State<ConversationsPage> {
   }
 
   Future<void> _open(Conversation conv) async {
+    if (widget.embedded) {
+      widget.onSelect?.call(conv);
+      return;
+    }
     await Navigator.of(context).push(
       MaterialPageRoute(builder: (_) => ChatPage(conversation: conv)),
     );
@@ -339,11 +384,15 @@ class ConversationsPageState extends State<ConversationsPage> {
   }
 
   Future<bool> _confirmDelete(Conversation conv) async {
+    // 2026-12（用户要求）：有待确认提案时确认文案要明确数量与去向。
+    final message =
+        await AssistantService.instance.conversationDeletionMessage(conv);
+    if (!mounted) return false;
     final confirm = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('删除对话'),
-        content: Text('删除「${conv.title}」？其待确认提案会保留在待确认区。'),
+        content: Text(message),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(context).pop(false),
@@ -364,7 +413,10 @@ class ConversationsPageState extends State<ConversationsPage> {
   }
 
   Future<void> _deleteConfirmed(Conversation conv) async {
-    await AppDatabase.instance.deleteConversation(conv.id);
+    // 删除走服务侧唯一入口（取消在途回合 + 清理对话内图片 + 提案归属通知）
+    await AssistantService.instance.deleteConversation(conv.id);
+    // 2026-12（用户要求）：被删对话正被打开时，容器要移除其打开状态并开新对话。
+    widget.onConversationDeleted?.call(conv);
     await reload();
   }
 
@@ -474,6 +526,7 @@ class ConversationsPageState extends State<ConversationsPage> {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final totalPending = _pendingCounts.values.fold<int>(0, (a, b) => a + b);
+    if (widget.embedded) return _buildEmbedded(cs, totalPending);
     return Scaffold(
       appBar: AppBar(
         title: _searching
@@ -545,6 +598,75 @@ class ConversationsPageState extends State<ConversationsPage> {
               onPressed: _newConversation,
               child: const Icon(Icons.add),
             ),
+    );
+  }
+
+  /// 内嵌（Drawer）形态：无 Scaffold/AppBar/FAB。
+  /// 头部行 = 标题 + 新建/搜索/待确认/模型配置；搜索框就地展开，
+  /// 命中经 onSelect 带出定位消息 id（ux-improvements §4：不再 push，
+  /// 返回语义由 Drawer 开关承载，不会出现「回不到搜索」）。
+  Widget _buildEmbedded(ColorScheme cs, int totalPending) {
+    return SafeArea(
+      child: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 4, 0),
+            child: Row(
+              children: [
+                Text('对话', style: Theme.of(context).textTheme.titleLarge),
+                const Spacer(),
+                IconButton(
+                  tooltip: '新建对话',
+                  icon: const Icon(Icons.add_comment_outlined),
+                  onPressed: _newConversation,
+                ),
+                IconButton(
+                  tooltip: _searching ? '退出搜索' : '搜索',
+                  icon: Icon(_searching ? Icons.close : Icons.search),
+                  onPressed: () => _setSearching(!_searching),
+                ),
+                IconButton(
+                  tooltip: '待确认区',
+                  icon: Badge(
+                    label: AnimatedSwitcher(
+                      duration: const Duration(milliseconds: 150),
+                      child: Text('$totalPending', key: ValueKey(totalPending)),
+                    ),
+                    isLabelVisible: totalPending > 0,
+                    child: const Icon(Icons.fact_check_outlined),
+                  ),
+                  onPressed: () => Navigator.of(context).push(
+                    MaterialPageRoute(builder: (_) => const ApprovalsPage()),
+                  ),
+                ),
+                IconButton(
+                  tooltip: '模型配置',
+                  icon: const Icon(Icons.model_training),
+                  onPressed: () => Navigator.of(context).push(
+                    MaterialPageRoute(builder: (_) => const ModelPickerPage()),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (_searching)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
+              child: TextField(
+                controller: _searchCtrl,
+                autofocus: true,
+                decoration: const InputDecoration(
+                  hintText: '搜索对话标题与消息内容',
+                  border: InputBorder.none,
+                ),
+                onChanged: _runSearch,
+              ),
+            ),
+          Expanded(
+            child: _searching ? _buildSearchResults(cs) : _buildList(cs),
+          ),
+        ],
+      ),
     );
   }
 
@@ -731,6 +853,12 @@ class ConversationsPageState extends State<ConversationsPage> {
                         h.conversation.updatedAt, DateTime.now()),
                     style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant)),
             onTap: () async {
+              // ux-improvements §5.1：内嵌模式经容器切换对话并携带命中定位。
+              if (widget.embedded) {
+                widget.onSelect?.call(h.conversation,
+                    scrollToMessageId: h.matchedMessageId);
+                return;
+              }
               await Navigator.of(context).push(
                 MaterialPageRoute(
                   builder: (_) => ChatPage(

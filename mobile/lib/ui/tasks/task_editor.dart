@@ -6,29 +6,22 @@ import 'package:uuid/uuid.dart';
 import '../../models/message.dart';
 import '../../models/task.dart';
 import '../../services/database.dart';
+import '../../services/reminder_service.dart';
 import '../../services/task_scale.dart';
 import '../../services/text_width.dart';
 import '../shared/segmented_selector.dart';
 
 /// 任务编辑器结果：task 为保存后的任务；deleted=true 表示用户在编辑器内删除。
 /// 返回 null = 用户取消。编辑器本身不写数据库，持久化与撤销注册由调用方负责。
-///
-/// 设定父任务导致父级范围扩大时（设计 §7 三选之一）：[parentExpanded] 为
-/// 扩大范围后的父任务，[parentBefore] 为原父任务（供撤销恢复）。
+/// v18 起编辑器不管依赖关系（依赖任务在详情面板维护），结果只携带任务本体。
 class TaskEditorResult {
   final Task? task;
   final bool deleted;
-  final Task? parentExpanded;
-  final Task? parentBefore;
 
-  const TaskEditorResult.save(this.task,
-      {this.parentExpanded, this.parentBefore})
-      : deleted = false;
+  const TaskEditorResult.save(this.task) : deleted = false;
   const TaskEditorResult.delete()
       : task = null,
-        deleted = true,
-        parentExpanded = null,
-        parentBefore = null;
+        deleted = true;
 }
 
 /// 任务编辑器（设计 §7）：半屏 modal，手动编辑全部字段。
@@ -108,14 +101,11 @@ class _TaskEditorSheetState extends State<_TaskEditorSheet>
   DateTime? _startAt;
   DateTime? _endAt;
   late String _priority;
+  late String _remindKind;
   late bool _isAnnual;
   String? _sourceMessageId;
   Message? _sourceMessage;
   bool _sourceLoaded = false;
-
-  /// 父任务（设计 §7，v2.2）：可空，仅一级；候选在 initState 加载。
-  String? _parentId;
-  List<Task> _parentCandidates = [];
 
   bool get _isEditing => widget.existing != null;
 
@@ -134,35 +124,15 @@ class _TaskEditorSheetState extends State<_TaskEditorSheet>
     _startAt = _fromMs(e?.startAt ?? widget.seedStartAt);
     _endAt = _fromMs(e?.endAt ?? widget.seedEndAt);
     _priority = e?.priority ?? TaskPriority.normal;
+    _remindKind = e?.remindKind ?? TaskRemindKind.notification;
     _isAnnual = e?.isAnnual ?? false;
     _sourceMessageId = widget.sourceMessageId ?? e?.sourceMessageId;
-    _parentId = e?.parentId;
     _flashCtrl = AnimationController(
         vsync: this, duration: const Duration(milliseconds: 700));
     _savePulseCtrl = AnimationController(
         vsync: this, duration: const Duration(milliseconds: 450));
     _titleCtrl.addListener(() => setState(() {}));
     _loadSourceMessage();
-    _loadParentCandidates();
-  }
-
-  /// 父任务候选（设计 §7）：尺度不小于本任务、排除自身/已有父级的任务
-  /// （仅一级，已有父级者不能再作父）、is_annual 年度重复任务（范围语义
-  /// 逐年平移，不宜作父）。尺度随时间编辑实时变化，尺度过滤在下拉时进行。
-  Future<void> _loadParentCandidates() async {
-    final tasks =
-        await AppDatabase.instance.getTasks(status: TaskStatus.active);
-    if (!mounted) return;
-    setState(() {
-      _parentCandidates = tasks
-          .where((t) =>
-              t.id != widget.existing?.id && t.parentId == null && !t.isAnnual)
-          .toList();
-      if (_parentId != null &&
-          !_parentCandidates.any((t) => t.id == _parentId)) {
-        _parentId = null;
-      }
-    });
   }
 
   @override
@@ -359,60 +329,6 @@ class _TaskEditorSheetState extends State<_TaskEditorSheet>
     );
   }
 
-  /// 父任务下拉：尺度随时间编辑实时变化，候选按当前尺度过滤
-  /// （父尺度 ≥ 子尺度；不定时子任务可选任意候选）。
-  Widget _parentDropdown() {
-    final childRank = timeScaleRank(
-        deriveTimeScale(_startAt, _kind == TaskKind.range ? _endAt : null));
-    final eligible = _parentCandidates
-        .where((t) =>
-            timeScaleRank(deriveTaskScale(t.startAt, t.endAt, kind: t.kind)) >=
-                  childRank)
-        .toList();
-    final value =
-        eligible.any((t) => t.id == _parentId) ? _parentId : null;
-    return DropdownButton<String?>(
-      value: value,
-      isExpanded: true,
-      underline: const SizedBox.shrink(),
-      items: [
-        const DropdownMenuItem(value: null, child: Text('无')),
-        for (final t in eligible)
-          DropdownMenuItem(
-            value: t.id,
-            child: Text(
-              '${t.title}（${timeScaleLabel(deriveTaskScale(t.startAt, t.endAt, kind: t.kind))}）',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
-          ),
-      ],
-      onChanged: (v) => setState(() => _parentId = v),
-    );
-  }
-
-  /// 范围不符时的三选对话框（设计 §7）：扩大父级范围 / 缩小本级范围 / 取消。
-  Future<String?> _chooseRangeFix() {
-    return showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('范围超出父任务'),
-        content: const Text('子任务的时间范围需包含在父任务范围内。'),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.of(ctx).pop('cancel'),
-              child: const Text('取消')),
-          TextButton(
-              onPressed: () => Navigator.of(ctx).pop('shrink'),
-              child: const Text('缩小本级范围')),
-          FilledButton(
-              onPressed: () => Navigator.of(ctx).pop('expand'),
-              child: const Text('扩大父级范围')),
-        ],
-      ),
-    );
-  }
-
   void _snack(String text) {
     if (!mounted) return; // P3-5：await 之后调用时页面可能已销毁
     ScaffoldMessenger.of(context)
@@ -437,70 +353,6 @@ class _TaskEditorSheetState extends State<_TaskEditorSheet>
       }
     }
 
-    // 父任务约束（设计 §7，v2.2）：子尺度 ≤ 父尺度；双方有时间时
-    // 子范围必须 ⊂ 父范围，不符则三选；父不定时则子必须不定时。
-    Task? parentExpanded;
-    Task? parentBefore;
-    var parentId = _parentId;
-    if (parentId != null) {
-      final candidates =
-          _parentCandidates.where((t) => t.id == parentId).toList();
-      if (candidates.isEmpty) {
-        parentId = null; // 候选已被删除/失效
-      } else {
-        final parent = candidates.first;
-        final parentRank =
-            timeScaleRank(
-                  deriveTaskScale(parent.startAt, parent.endAt, kind: parent.kind));
-        final childRank = timeScaleRank(
-            deriveTimeScale(start, kind == TaskKind.range ? end : null));
-        if (childRank > parentRank) {
-          _snack('子任务尺度不能大于父任务尺度');
-          return;
-        }
-        final psMs = parent.startAt;
-        if (psMs == null && start != null) {
-          _snack('不定时父任务的子任务也必须是不定时');
-          return;
-        }
-        if (psMs != null && start != null) {
-          final peMs = parent.endAt ?? psMs;
-          var csMs = start.millisecondsSinceEpoch;
-          var ceMs =
-              kind == TaskKind.range ? end!.millisecondsSinceEpoch : csMs;
-          if (csMs < psMs || ceMs > peMs) {
-            final choice = await _chooseRangeFix();
-            if (!mounted) return;
-            if (choice == null || choice == 'cancel') return; // 中止保存
-            if (choice == 'expand') {
-              parentBefore = parent;
-              final ns = csMs < psMs ? csMs : psMs;
-              final ne = ceMs > peMs ? ceMs : peMs;
-              final staysPoint =
-                  parent.kind == TaskKind.point && ns == ne;
-              parentExpanded = parent.copyWith(
-                kind: staysPoint ? TaskKind.point : TaskKind.range,
-                startAt: () => ns,
-                endAt: () => staysPoint ? null : ne,
-              );
-            } else {
-              // 缩小本级：钳进父范围；父为点任务或钳后退化时本级变点
-              csMs = csMs.clamp(psMs, peMs);
-              ceMs = ceMs.clamp(psMs, peMs);
-              if (ceMs <= csMs || parent.kind == TaskKind.point) {
-                start = DateTime.fromMillisecondsSinceEpoch(csMs);
-                end = null;
-                kind = TaskKind.point;
-              } else {
-                start = DateTime.fromMillisecondsSinceEpoch(csMs);
-                end = DateTime.fromMillisecondsSinceEpoch(ceMs);
-              }
-            }
-          }
-        }
-      }
-    }
-
     final now = DateTime.now().millisecondsSinceEpoch;
     final e = widget.existing;
     final desc = _descCtrl.text.trim();
@@ -512,15 +364,14 @@ class _TaskEditorSheetState extends State<_TaskEditorSheet>
       startAt: start?.millisecondsSinceEpoch,
       endAt: end?.millisecondsSinceEpoch,
       priority: _priority,
+      remindKind: _remindKind,
       isAnnual: _isAnnual,
       sourceMessageId: _sourceMessageId,
       status: e?.status ?? TaskStatus.active,
       createdAt: e?.createdAt ?? now,
       updatedAt: now,
-      parentId: parentId,
     );
-    Navigator.of(context).pop(TaskEditorResult.save(task,
-        parentExpanded: parentExpanded, parentBefore: parentBefore));
+    Navigator.of(context).pop(TaskEditorResult.save(task));
   }
 
   @override
@@ -652,6 +503,54 @@ class _TaskEditorSheetState extends State<_TaskEditorSheet>
               ),
             ),
             const SizedBox(height: 12),
+            // 提醒档位（2026-12 用户定稿）：有开始时间的任务到点提醒，
+            // 通知可滑走 / 常驻需手动关闭 / 闹钟全屏响铃。无时间任务不排提醒。
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Text('提醒', style: Theme.of(context).textTheme.labelLarge),
+                    if (_startAt == null) ...[
+                      const SizedBox(width: 8),
+                      Text('设置开始时间后到点提醒',
+                          style: TextStyle(
+                              fontSize: 12, color: scheme.onSurfaceVariant)),
+                    ],
+                  ],
+                ),
+                const SizedBox(height: 6),
+                IgnorePointer(
+                  ignoring: _startAt == null,
+                  child: Opacity(
+                    opacity: _startAt == null ? 0.45 : 1,
+                    child: SegmentedSelector<int>(
+                      values: const [0, 1, 2],
+                      labels: [
+                        for (final k in TaskRemindKind.all)
+                          TaskRemindKind.label(k),
+                      ],
+                      icons: const [
+                        Icons.notifications_outlined,
+                        Icons.push_pin_outlined,
+                        Icons.alarm,
+                      ],
+                      height: 36,
+                      selected: TaskRemindKind.all.indexOf(_remindKind),
+                      onChanged: (i) {
+                        setState(() => _remindKind = TaskRemindKind.all[i]);
+                        // 闹钟档需要全屏 intent 权限（Android 14+ 默认关）：
+                        // 在用户主动选择时请求一次，结果缓存给排程降级用
+                        if (TaskRemindKind.all[i] == TaskRemindKind.alarm) {
+                          ReminderService.instance.requestFullScreenIntent();
+                        }
+                      },
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
             // 尺度（设计 §7，v2.1）：只读展示当前派生时间尺度，随时间选择实时变化
             Row(
               children: [
@@ -667,15 +566,6 @@ class _TaskEditorSheetState extends State<_TaskEditorSheet>
               ],
             ),
             const SizedBox(height: 8),
-            // 父任务（设计 §7，v2.2）：候选 = 尺度不小于本任务的任务，
-            // 排除自身/已有父级/年度重复任务；仅一级。
-            Row(
-              children: [
-                Text('父任务', style: Theme.of(context).textTheme.labelLarge),
-                const SizedBox(width: 12),
-                Expanded(child: _parentDropdown()),
-              ],
-            ),
             if (_sourceMessageId != null)
               Card(
                 margin: const EdgeInsets.only(top: 4),

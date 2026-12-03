@@ -20,7 +20,12 @@ enum ProposalCardDensity {
 ///
 /// 状态标语义与配色：pending 黄 / applied 绿 / rejected 灰 / failed 红。
 /// 各入口回调由所在页面注入；组件本身不触服务层。
-class ProposalCard extends StatelessWidget {
+///
+/// 2026-12（用户定稿）：[expandable] = true 时卡片为**展开式**——
+/// 收起态只有单行标题（maxLines 1 + 省略号，标题恒不溢出）+ 状态标 +
+/// 展开箭头；点开才显示关键 diff 与通过/拒绝按钮。提案托盘默认启用，
+/// 待确认区保持 full 平铺（那边有筛选与批量操作，信息量诉求不同）。
+class ProposalCard extends StatefulWidget {
   final ChangeProposal proposal;
   final ProposalCardDensity density;
 
@@ -39,6 +44,9 @@ class ProposalCard extends StatelessWidget {
   /// compact 密度、pending 状态时的「去审批」回调；null 时不显示。
   final VoidCallback? onGoToApprovals;
 
+  /// 展开式卡片（见类注释）；仅 full 密度 + pending 状态生效。
+  final bool expandable;
+
   const ProposalCard({
     super.key,
     required this.proposal,
@@ -48,9 +56,17 @@ class ProposalCard extends StatelessWidget {
     this.onUndo,
     this.onResubmit,
     this.onGoToApprovals,
+    this.expandable = false,
   });
 
-  bool get _pending => proposal.status == ProposalStatus.pending;
+  @override
+  State<ProposalCard> createState() => _ProposalCardState();
+}
+
+class _ProposalCardState extends State<ProposalCard> {
+  bool _open = false;
+
+  bool get _pending => widget.proposal.status == ProposalStatus.pending;
 
   /// 状态标（图标 + 文案 + 语义色），§7 唯一事实源。
   static (IconData, String, Color) statusVisual(ColorScheme cs, String status) =>
@@ -85,7 +101,7 @@ class ProposalCard extends StatelessWidget {
       };
 
   Widget _statusBadge(ColorScheme cs) {
-    final (icon, label, color) = statusVisual(cs, proposal.status);
+    final (icon, label, color) = statusVisual(cs, widget.proposal.status);
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -99,7 +115,7 @@ class ProposalCard extends StatelessWidget {
   /// 关键 diff：payload 的标量条目（跳过 `_undo` 等内部快照），至多 4 条。
   List<MapEntry<String, String>> _diffEntries() {
     final entries = <MapEntry<String, String>>[];
-    for (final e in proposal.payload.entries) {
+    for (final e in widget.proposal.payload.entries) {
       if (e.key.startsWith('_')) continue;
       if (e.key == 'base') continue; // crdt base 版本快照，非展示内容
       final v = e.value;
@@ -114,14 +130,17 @@ class ProposalCard extends StatelessWidget {
     final cs = Theme.of(context).colorScheme;
     return Card(
       margin: EdgeInsets.symmetric(
-          vertical: density == ProposalCardDensity.compact ? 4 : 2),
-      child: density == ProposalCardDensity.compact
+          vertical: widget.density == ProposalCardDensity.compact ? 4 : 2),
+      child: widget.density == ProposalCardDensity.compact
           ? _buildCompact(cs)
-          : _buildFull(cs),
+          : (widget.expandable && _pending
+              ? _buildExpandable(cs)
+              : _buildFull(cs)),
     );
   }
 
   Widget _buildCompact(ColorScheme cs) {
+    final proposal = widget.proposal;
     return ListTile(
       dense: true,
       leading: Icon(_toolIcon(proposal.tool), size: 20),
@@ -140,22 +159,157 @@ class ProposalCard extends StatelessWidget {
           _statusBadge(cs),
         ],
       ),
-      trailing: _pending && onGoToApprovals != null
+      trailing: _pending && widget.onGoToApprovals != null
           ? TextButton(
               style: TextButton.styleFrom(
                   minimumSize: const Size(64, 48),
                   tapTargetSize: MaterialTapTargetSize.padded),
-              onPressed: onGoToApprovals,
+              onPressed: widget.onGoToApprovals,
               child: const Text('去审批'))
           : null,
     );
   }
 
-  Widget _buildFull(ColorScheme cs) {
-    final diff = _diffEntries();
+  /// 副信息行：类别 · 工具名 · 状态标（full 与展开式共用）。
+  Widget _metaRow(ColorScheme cs) {
+    final proposal = widget.proposal;
     final category =
         kToolCategoryLabels[ProposalService.toolCategory(proposal.tool)] ??
             proposal.tool;
+    return Row(
+      children: [
+        Flexible(
+          child: Text('$category · ${proposal.tool} · ',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant)),
+        ),
+        _statusBadge(cs),
+      ],
+    );
+  }
+
+  /// 关键 diff 列（full 与展开式共用）。
+  Widget _diffColumn(ColorScheme cs) {
+    final diff = _diffEntries();
+    if (diff.isEmpty) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(top: 4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          for (final e in diff)
+            Text('${e.key}: ${e.value}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant)),
+        ],
+      ),
+    );
+  }
+
+  /// full 密度的操作区（通过/拒绝 或 撤销/重新提交）。
+  Widget? _actionWidget() {
+    final proposal = widget.proposal;
+    if (_pending) {
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          TextButton(
+              style: TextButton.styleFrom(
+                  minimumSize: const Size(64, 48),
+                  tapTargetSize: MaterialTapTargetSize.padded),
+              onPressed: widget.onApprove,
+              child: const Text('通过')),
+          TextButton(
+              style: TextButton.styleFrom(
+                  minimumSize: const Size(64, 48),
+                  tapTargetSize: MaterialTapTargetSize.padded),
+              onPressed: widget.onReject,
+              child: const Text('拒绝')),
+        ],
+      );
+    }
+    if (proposal.status == ProposalStatus.applied && widget.onUndo != null) {
+      return TextButton(
+          style: TextButton.styleFrom(
+              minimumSize: const Size(64, 48),
+              tapTargetSize: MaterialTapTargetSize.padded),
+          onPressed: widget.onUndo,
+          child: const Text('撤销'));
+    }
+    if (proposal.status == ProposalStatus.superseded &&
+        widget.onResubmit != null) {
+      return TextButton(
+          style: TextButton.styleFrom(
+              minimumSize: const Size(64, 48),
+              tapTargetSize: MaterialTapTargetSize.padded),
+          onPressed: widget.onResubmit,
+          child: const Text('重新提交'));
+    }
+    return null;
+  }
+
+  /// 展开式（2026-12）：收起 = 单行标题 + 状态标 + 箭头；点开显示 diff 与操作。
+  Widget _buildExpandable(ColorScheme cs) {
+    final proposal = widget.proposal;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        InkWell(
+          onTap: () => setState(() => _open = !_open),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(12, 6, 4, 6),
+            child: Row(
+              children: [
+                Icon(_toolIcon(proposal.tool),
+                    size: 20, color: cs.onSurfaceVariant),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(proposal.summary,
+                          // 收起恒单行省略（标题不溢出）；展开显示全文
+                          maxLines: _open ? null : 1,
+                          overflow:
+                              _open ? null : TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 13)),
+                      const SizedBox(height: 2),
+                      _metaRow(cs),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  tooltip: _open ? '收起' : '展开',
+                  visualDensity: VisualDensity.compact,
+                  icon: Icon(_open ? Icons.expand_less : Icons.expand_more),
+                  onPressed: () => setState(() => _open = !_open),
+                ),
+              ],
+            ),
+          ),
+        ),
+        if (_open)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(40, 0, 8, 4),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _diffColumn(cs),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: _actionWidget() ?? const SizedBox.shrink(),
+                ),
+              ],
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _buildFull(ColorScheme cs) {
+    final proposal = widget.proposal;
     return Padding(
       padding: const EdgeInsets.fromLTRB(12, 8, 4, 8),
       child: Row(
@@ -169,65 +323,12 @@ class ProposalCard extends StatelessWidget {
                 Text(proposal.summary,
                     maxLines: 2, overflow: TextOverflow.ellipsis),
                 const SizedBox(height: 2),
-                Row(
-                  children: [
-                    Flexible(
-                      child: Text('$category · ${proposal.tool} · ',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                              fontSize: 11, color: cs.onSurfaceVariant)),
-                    ),
-                    _statusBadge(cs),
-                  ],
-                ),
-                if (diff.isNotEmpty)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 4),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        for (final e in diff)
-                          Text('${e.key}: ${e.value}',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                  fontSize: 11, color: cs.onSurfaceVariant)),
-                      ],
-                    ),
-                  ),
+                _metaRow(cs),
+                _diffColumn(cs),
               ],
             ),
           ),
-          if (_pending) ...[
-            TextButton(
-                style: TextButton.styleFrom(
-                    minimumSize: const Size(64, 48),
-                    tapTargetSize: MaterialTapTargetSize.padded),
-                onPressed: onApprove,
-                child: const Text('通过')),
-            TextButton(
-                style: TextButton.styleFrom(
-                    minimumSize: const Size(64, 48),
-                    tapTargetSize: MaterialTapTargetSize.padded),
-                onPressed: onReject,
-                child: const Text('拒绝')),
-          ] else if (proposal.status == ProposalStatus.applied &&
-              onUndo != null)
-            TextButton(
-                style: TextButton.styleFrom(
-                    minimumSize: const Size(64, 48),
-                    tapTargetSize: MaterialTapTargetSize.padded),
-                onPressed: onUndo,
-                child: const Text('撤销'))
-          else if (proposal.status == ProposalStatus.superseded &&
-              onResubmit != null)
-            TextButton(
-                style: TextButton.styleFrom(
-                    minimumSize: const Size(64, 48),
-                    tapTargetSize: MaterialTapTargetSize.padded),
-                onPressed: onResubmit,
-                child: const Text('重新提交')),
+          if (_actionWidget() case final action?) action,
         ],
       ),
     );

@@ -64,7 +64,7 @@ void main() {
     Widget wrap(Widget child) =>
         MaterialApp(home: Scaffold(body: Column(children: [child])));
 
-    testWidgets("三个胶囊同高（32）+ 行右内边距 12 + 命中高 ≤36",
+    testWidgets("三个胶囊同高（32）+ 行右内边距 16 + 命中高 ≤36",
         (tester) async {
       await tester.pumpWidget(wrap(ReasoningPillRow(
         modelLabel: "DeepSeek V4.1 Flash",
@@ -90,11 +90,12 @@ void main() {
       expect(strength.height, model.height);
       expect(meter.height, model.height);
 
-      // 圆环不再被压在行右边缘：右内边距 12（与左 12 对称）。
+      // 圆环视觉右缘 = 全局右缘口径 kEdgeMargin(16)（2026-12 ux-improvements §3，
+      // 取代 F38 的左右对称 12——左侧 12 与消息流对齐不变）。
       final rowRect = tester.getRect(find.byType(ReasoningPillRow));
       final meterRect =
           tester.getRect(find.byKey(const ValueKey("context-meter-pill")));
-      expect(rowRect.right - meterRect.right, closeTo(12, 1));
+      expect(rowRect.right - meterRect.right, closeTo(16, 1));
 
       // 命中区：不为 48dp 撑高整行，但 ≥36。
       expect(ContextMeter.hitSize, 36);

@@ -13,12 +13,14 @@ import '../../services/assistant/screenshot_convention.dart';
 import '../../services/app_log.dart';
 import '../../services/ai_client.dart';
 import '../../services/assistant/assistant_client.dart';
+import '../../services/assistant/proposal_executor.dart';
+import '../../services/assistant/proposal_service.dart';
 import '../../services/database.dart';
 import '../../services/library_file_service.dart';
 import '../../services/context_window.dart';
 import '../../services/model_capabilities.dart';
 import '../library/files_page.dart' show libraryFileIcon;
-import 'approvals_page.dart';
+import '../shared/breakpoints.dart';
 import 'model_picker.dart';
 import 'attachment_picker.dart';
 import 'conversation_export.dart';
@@ -29,7 +31,7 @@ import 'widgets/code_block.dart';
 import 'widgets/collapsible_content.dart';
 import 'widgets/input_bar.dart';
 import 'widgets/process_section.dart';
-import 'widgets/proposal_card.dart';
+import 'widgets/proposal_tray.dart';
 import 'widgets/reasoning_pill_row.dart';
 import 'widgets/streaming_blocks.dart';
 import 'widgets/suggestion_chips.dart';
@@ -48,22 +50,24 @@ List<T> clampScreenshotBatch<T>(List<T> picked) =>
 // F03 Step2/3：截图整理约定已下沉到
 // services/assistant/screenshot_convention.dart（UI 横幅与模型系统前言共用）。
 
-/// F03：空文本 + 含截图时的默认可发送指令（此前空文本会被 _send 直接吞掉，
-/// 用户面对「点了发送没反应」）。
-const String kScreenshotOnlyDefaultText = '帮我整理这些截图。';
-
-/// F03：决定本回合要发送的文本（纯函数，便于单测）。
+/// 决定本回合要发送的文本（纯函数，便于单测）。
 ///
-/// - 有文本 → 原文；
-/// - 无文本但含截图附件 → [kScreenshotOnlyDefaultText]；
-/// - 无文本也无截图 → null，调用方应拒绝发送（保持既有语义：纯空不可发）。
+/// 2026-12（用户定稿，取代 F03 的「空文本+截图 → 注入默认指令」）：
+/// 允许单独发送文件/图片——**有任何附件即可空文本发送**，且不再注入
+/// 「帮我整理这些截图」之类的默认话语：用户消息正文就是空的，
+/// 消息流里只显示附件卡、不显示空气泡；模型侧仍有系统前言约定
+/// （screenshot_convention，只进模型不进用户消息）。
+///
+/// - 有文本 → 原文（仅 trim）；
+/// - 无文本但有附件 → ''（空文本随附件发送）；
+/// - 无文本也无附件 → null，调用方应拒绝发送（纯空不可发）。
 String? outgoingTextFor({
   required String typed,
-  required bool hasScreenshotAttachments,
+  required bool hasAttachments,
 }) {
   final text = typed.trim();
   if (text.isNotEmpty) return text;
-  return hasScreenshotAttachments ? kScreenshotOnlyDefaultText : null;
+  return hasAttachments ? '' : null;
 }
 
 /// 对话页（assistant-v4-ui §3，2026-11-08 重设计）：
@@ -93,16 +97,38 @@ class ChatPage extends StatefulWidget {
   /// 首帧后滚动到该消息并高亮。
   final String? initialScrollToMessageId;
 
-  const ChatPage(
-      {super.key, required this.conversation, this.initialScrollToMessageId});
+  /// 2026-12 ux-improvements §5.1：助理主页把对话列表做成 Drawer 挂在
+  /// 本页 Scaffold 上（AppBar 自动出汉堡菜单）；独立 push 使用时为 null。
+  final Widget? drawer;
+
+  /// Drawer 开关回调（容器用来在打开时刷新列表）。
+  final void Function(bool isOpen)? onDrawerChanged;
+
+  /// 删除当前对话后的处理（§5.1 主页模式：容器切到新建草稿；
+  /// null = 旧行为 pop 路由）。
+  final VoidCallback? onDeleted;
+
+  const ChatPage({
+    super.key,
+    required this.conversation,
+    this.initialScrollToMessageId,
+    this.drawer,
+    this.onDrawerChanged,
+    this.onDeleted,
+  });
 
   @override
-  State<ChatPage> createState() => _ChatPageState();
+  State<ChatPage> createState() => ChatPageState();
 }
 
-class _ChatPageState extends State<ChatPage> {
+class ChatPageState extends State<ChatPage> {
   final _input = TextEditingController();
   final _scroll = ScrollController();
+
+  /// 跟随到底开关（2026-12 用户定稿）：流式期间允许上滚——
+  /// 用户滚离底部（>50dp）后停止自动跟随，回到底部附近自动恢复；
+  /// 自己发消息时强制回底。替代原先每个流事件无条件 jumpTo 的锁底行为。
+  bool _followBottom = true;
 
   /// 搜索定位目标（§2.3）：非 null 时在消息流里高亮该条并滚动到位。
   String? _searchHitMessageId;
@@ -244,15 +270,102 @@ class _ChatPageState extends State<ChatPage> {
   TurnPhase _phase = TurnPhase.starting;
   int _completedToolSteps = 0;
 
-  /// 当前已加载的 pending 提案真实条数（主进行态条的静态文案用）。
-  int get _pendingProposalCount {
-    var count = 0;
-    for (final list in _proposalsByBatch.values) {
-      for (final p in list) {
-        if (p.status == ProposalStatus.pending) count++;
-      }
+  /// 当前对话的全部 pending 提案（ux-improvements §5.3：托盘数据源，
+  /// 按批次插入顺序摊平）。
+  List<ChangeProposal> get _pendingProposals => [
+        for (final list in _proposalsByBatch.values)
+          ...list.where((p) => p.status == ProposalStatus.pending),
+      ];
+
+  /// 托盘审批执行中（防连点，与 approvals_page 同口径）。
+  bool _proposalBusy = false;
+
+  /// 托盘原地审批（F3 §3.1-4：通过 = 中振；拒绝不振）。
+  Future<void> _approveProposal(ChangeProposal p) async {
+    HapticFeedback.mediumImpact();
+    setState(() => _proposalBusy = true);
+    try {
+      final exec = await ProposalExecutor.instance.approve(p.id);
+      if (mounted && !exec.ok) _showSnack(exec.message);
+    } catch (e) {
+      if (mounted) _showSnack('操作失败：$e');
+    } finally {
+      if (mounted) setState(() => _proposalBusy = false);
     }
-    return count;
+    await _reload();
+  }
+
+  Future<void> _rejectProposal(ChangeProposal p) async {
+    setState(() => _proposalBusy = true);
+    try {
+      await ProposalExecutor.instance.reject(p.id);
+    } catch (e) {
+      if (mounted) _showSnack('操作失败：$e');
+    } finally {
+      if (mounted) setState(() => _proposalBusy = false);
+    }
+    await _reload();
+  }
+
+  /// 批量审批（2026-12 用户定稿：会话内提案支持全部通过/全部放弃）。
+  /// 逐条走 ProposalExecutor，与单条完全同口径（逐条落库、逐条校验），
+  /// 失败不中断后续，结束统一提示失败数并刷新。
+  Future<void> _approveAllProposals() async {
+    final all = _pendingProposals;
+    if (all.isEmpty) return;
+    HapticFeedback.mediumImpact();
+    setState(() => _proposalBusy = true);
+    var failed = 0;
+    try {
+      for (final p in all) {
+        try {
+          final exec = await ProposalExecutor.instance.approve(p.id);
+          if (!exec.ok) failed++;
+        } catch (_) {
+          failed++;
+        }
+      }
+      if (mounted && failed > 0) _showSnack('$failed 条提案执行失败');
+    } finally {
+      if (mounted) setState(() => _proposalBusy = false);
+    }
+    await _reload();
+  }
+
+  Future<void> _rejectAllProposals() async {
+    final all = _pendingProposals;
+    if (all.isEmpty) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('放弃全部提案'),
+        content: Text('放弃全部 ${all.length} 条待确认提案？此操作不可撤销。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('全部放弃'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    setState(() => _proposalBusy = true);
+    try {
+      for (final p in all) {
+        try {
+          await ProposalExecutor.instance.reject(p.id);
+        } catch (_) {
+          // 放弃失败不阻塞其余；刷新后状态自明
+        }
+      }
+    } finally {
+      if (mounted) setState(() => _proposalBusy = false);
+    }
+    await _reload();
   }
 
   @override
@@ -260,9 +373,13 @@ class _ChatPageState extends State<ChatPage> {
     super.initState();
     _conversation = widget.conversation;
     _searchHitMessageId = widget.initialScrollToMessageId;
+    _scroll.addListener(_onScrollFollow);
     _reload();
     // task-50：模型名称异步解析，不阻塞首帧
     unawaited(_refreshModelDisplayName());
+    // 2026-12 状态根治：提案状态全局通知（他处审批/拒绝/新提案也要刷新托盘）
+    ProposalService.instance.proposalsVersion
+        .addListener(_onProposalsChanged);
     // 多 Agent 并行：离开页面回合不死，回来时重新接上在途回合
     final active =
         AssistantService.instance.turnOf(widget.conversation.id);
@@ -271,6 +388,8 @@ class _ChatPageState extends State<ChatPage> {
 
   @override
   void dispose() {
+    ProposalService.instance.proposalsVersion
+        .removeListener(_onProposalsChanged);
     // 只退订，不取消回合（服务自持 pump；要取消用停止按钮）
     _turnSub?.cancel();
     _statusTimer?.cancel();
@@ -278,6 +397,15 @@ class _ChatPageState extends State<ChatPage> {
     _scroll.dispose();
     super.dispose();
   }
+
+  /// 提案状态全局变化（2026-12 状态根治）：任何页面的审批/拒绝/撤销/新提案
+  /// 都会走到这里，本页不再只在自己操作后才刷新（托盘/内联计数才不会脱节）。
+  void _onProposalsChanged() {
+    if (mounted) unawaited(_reload());
+  }
+
+  /// 供容器（助理主页 / HomeShell 切页）刷新：消息、草稿附件、提案全量重拉。
+  Future<void> reload() => _reload();
 
   Future<void> _reload() async {
     final db = AppDatabase.instance;
@@ -487,7 +615,14 @@ class _ChatPageState extends State<ChatPage> {
         _pendingAttachments.map(_metaOf),
       );
 
-  void _scrollToBottom() {
+  void _onScrollFollow() {
+    if (!_scroll.hasClients) return;
+    final pos = _scroll.position;
+    _followBottom = pos.maxScrollExtent - pos.pixels <= 50;
+  }
+
+  void _scrollToBottom({bool force = false}) {
+    if (!force && !_followBottom) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (_scroll.hasClients) {
         _scroll.jumpTo(_scroll.position.maxScrollExtent);
@@ -523,6 +658,11 @@ class _ChatPageState extends State<ChatPage> {
       {bool persist = true}) async {
     setState(() => _pendingAttachments = next);
     if (persist) {
+      // ux-improvements §5.2：草稿对话加附件 = 「已有内容」→ 落库后才能写草稿列。
+      if (next.isNotEmpty) {
+        await AssistantService.instance
+            .ensureConversationPersisted(_conversation);
+      }
       await AppDatabase.instance
           .setConversationDraftAttachments(_conversation.id, next);
     }
@@ -542,6 +682,8 @@ class _ChatPageState extends State<ChatPage> {
 
   /// F03 Step1（2026-11-03）：从相册多选截图 → 逐张复制进 attachment_store，
   /// 元数据写入 files 表，再加入当前对话的草稿附件。
+  /// v17（2026-12，用户定稿）：对话内上传的图片 `hidden: true` —— 随对话
+  /// 存储、不在库（文件分区）中显示；不再被任何消息/草稿引用时自动清理。
   ///
   /// 约束：单批最多 [maxScreenshotsPerBatch] 张（超出部分提示分批添加）；
   /// 逐张失败不阻塞其它图，失败数与超限数都会通过 SnackBar 可见反馈。
@@ -565,6 +707,7 @@ class _ChatPageState extends State<ChatPage> {
         x.path,
         name: x.name,
         mimeType: x.mimeType,
+        hidden: true,
       );
       if (file == null) {
         failed++;
@@ -592,6 +735,11 @@ class _ChatPageState extends State<ChatPage> {
     setState(() => _pendingAttachments.remove(a));
     AppDatabase.instance.setConversationDraftAttachments(
         _conversation.id, _pendingAttachments);
+    // v17：对话内图片（hidden）从草稿移除且不再被引用时清理，不留下孤儿文件
+    if (a.type == ChatAttachmentType.file) {
+      unawaited(
+          LibraryFileService.instance.deleteUnreferencedHiddenFiles([a.id]));
+    }
   }
 
   void _showSnack(String text) {
@@ -713,12 +861,15 @@ class _ChatPageState extends State<ChatPage> {
 
   Future<void> _deleteConversation() async {
     if (_busy) return;
+    // 2026-12（用户要求）：有待确认提案时确认文案要明确数量与去向。
+    final message = await AssistantService.instance
+        .conversationDeletionMessage(_conversation);
+    if (!mounted) return;
     final confirm = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
         title: const Text('删除对话'),
-        content:
-            Text('删除「${_conversation.title}」？其待确认提案会保留在待确认区。'),
+        content: Text(message),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(dialogContext).pop(false),
@@ -732,8 +883,15 @@ class _ChatPageState extends State<ChatPage> {
       ),
     );
     if (confirm != true || !mounted) return;
-    await AppDatabase.instance.deleteConversation(_conversation.id);
-    if (mounted) Navigator.of(context).pop();
+    // 删除走服务侧唯一入口（取消在途回合 + 清理对话内图片 + 提案归属通知）
+    await AssistantService.instance.deleteConversation(_conversation.id);
+    if (!mounted) return;
+    // §5.1 主页模式没有可 pop 的路由：由容器切换到新建草稿。
+    if (widget.onDeleted != null) {
+      widget.onDeleted!();
+    } else {
+      Navigator.of(context).pop();
+    }
   }
 
   // ---- 回合订阅（pump 在服务侧，本页只渲染事件） ----
@@ -744,7 +902,60 @@ class _ChatPageState extends State<ChatPage> {
     _phase = handle.phase.value;
     handle.phase.addListener(_onTurnPhaseChanged);
     _startStatusTimer();
+    // 2026-12 状态根治：订阅新事件之前，先把服务侧已流出的事件历史
+    // 回放一遍——broadcast 流不回放，离开页面期间的正文/工具块只存在
+    // 服务侧缓冲里；不回放则切回页面时流式区从空白重来
+    // （「切换对话再切回来，正在输出的内容消失」的根因）。
+    _replayTurnHistory(handle.eventHistory);
     _turnSub = handle.events.listen(_onTurnEvent);
+  }
+
+  /// 回放服务侧事件历史重建流式分段：逐事件做与 [_onTurnEvent] 相同的
+  /// 状态变更，但不发 setState 风暴（末尾一次刷新 + 按需一次重载）。
+  void _replayTurnHistory(List<AssistantEvent> history) {
+    if (history.isEmpty) return;
+    var needsReload = false;
+    for (final ev in history) {
+      switch (ev) {
+        case AssistantTurnStarted():
+          _completedToolSteps = 0;
+          needsReload = true;
+        case AssistantThinkingDelta():
+          _updateThinkingSegment(ev);
+        case AssistantTextDelta():
+          _updateTextSegment(ev.fullText);
+        case AssistantToolBlockStarted():
+          _sealTextSegment();
+          _segments.add(ChatStreamSegment(
+              kind: ChatStreamSegmentKind.tool, startedAt: DateTime.now())
+            ..blockIndex = ev.index);
+        case AssistantProposalCreated():
+          _settleToolSegment(
+            index: _blockIndexOfProposal(ev.proposal),
+            toolName: ev.proposal.tool,
+            summary: ev.proposal.summary,
+            status: '待确认',
+          );
+          needsReload = true;
+        case AssistantToolMessage():
+          final failed = ev.content.startsWith('一个动作未能理解');
+          if (!failed) _completedToolSteps++;
+          _settleToolSegment(
+            index: ev.blockIndex,
+            status: failed ? '未能理解，已跳过' : kToolStatusDone,
+            detail: ev.content,
+            failed: failed,
+          );
+          needsReload = true;
+        case AssistantTurnError():
+          _errorText = ev.message;
+        case AssistantTurnDone():
+          break; // 在途回合的历史不含 done（结束后已从在途表移除）；防御性忽略
+      }
+    }
+    setState(() {});
+    if (needsReload) unawaited(_reload());
+    _scrollToBottom();
   }
 
   /// 阶段变化 → 主进行态条文案（ValueNotifier 回调，可能在 build 之外）。
@@ -801,7 +1012,7 @@ class _ChatPageState extends State<ChatPage> {
         if (!failed) setState(() => _completedToolSteps++);
         setState(() => _settleToolSegment(
               index: ev.blockIndex,
-              status: failed ? '未能理解，已跳过' : '已回注',
+              status: failed ? '未能理解，已跳过' : kToolStatusDone,
               detail: ev.content,
               failed: failed,
             ));
@@ -937,13 +1148,16 @@ class _ChatPageState extends State<ChatPage> {
 
   void _send() {
     if (_busy) return;
-    // F03：空文本 + 截图 → 默认指令（其它空文本仍不可发）。
+    // 2026-12：有任何附件即可空文本发送（不再注入默认话语）。
     final text = outgoingTextFor(
       typed: _input.text,
-      hasScreenshotAttachments: _hasScreenshotAttachments,
+      hasAttachments: _pendingAttachments.isNotEmpty,
     );
     if (text == null) return;
     _input.clear();
+    // 自己发消息：强制回到底部并恢复跟随（2026-12 跟随到底策略）
+    _followBottom = true;
+    _scrollToBottom(force: true);
     final attachments = List<ChatAttachment>.of(_pendingAttachments);
     setState(() {
       _segments = [];
@@ -1184,6 +1398,10 @@ class _ChatPageState extends State<ChatPage> {
     final cs = Theme.of(context).colorScheme;
     final empty = _messages.isEmpty && !_busy;
     return Scaffold(
+      // ux-improvements §5.1：主页模式下挂对话列表 Drawer，
+      // ChatAppBar（内部 AppBar）自动显示汉堡入口。
+      drawer: widget.drawer,
+      onDrawerChanged: widget.onDrawerChanged,
       appBar: ChatAppBar(
         title: _conversation.title,
         onRename: _rename,
@@ -1198,61 +1416,82 @@ class _ChatPageState extends State<ChatPage> {
             child: GestureDetector(
               behavior: HitTestBehavior.translucent,
               onTap: () => FocusScope.of(context).unfocus(),
-              child: empty ? _buildEmpty(cs) : _buildMessageList(cs),
+              // ux-improvements §7：宽屏阅读限宽居中（compact 零包装）。
+              child: centerConstrained(
+                  context, empty ? _buildEmpty(cs) : _buildMessageList(cs)),
             ),
           ),
-          // F21 第②阶段：全页唯一主进行态条——固定在消息流与输入栏之间，
-          // 不随消息滚走；停止键唯一在这里。
-          TurnActivityBar(
-            phase: _phase,
-            // B22：显式门控——回合结束后即使 phase 残留也不再显示进行中。
-            active: _busy,
-            completedSteps: _completedToolSteps,
-            pendingCount: _pendingProposalCount,
-            onStop: _busy ? _cancel : null,
-          ),
-          // F36 方案A：胶囊行（模型胶囊最左 + 思考强度胶囊 + 右侧上下文圆环）。
-          ReasoningPillRow(
-            modelLabel: _modelLabel,
-            onModelTap: _switchModel,
-            reasoningText: reasoningPillText(_effectiveReasoning),
-            reasoningActive: _effectiveReasoning != null,
-            showReasoning: _reasoningSupported,
-            onReasoningTap: _openReasoningPanel,
-            // F40：有真实 usage 时圆环直接用 promptTokens，否则回退字符估算。
-            usedTokens: _contextUsedTokens,
-            // F41：上限来自解析层（手动配置 > 端点上报 > 模型表 > 32k 兜底）。
-            limitTokens: _contextWindow.tokens,
-            window: _contextWindow,
-            usage: _usageForDisplay,
-          ),
-          // F03 Step2（2026-11-03）：草稿含图片时显示「单张成条 + 敏感信息离设备」提示。
-          if (_hasScreenshotAttachments) _buildScreenshotsHint(cs),
-          ChatInputBar(
-            controller: _input,
-            busy: _busy,
-            // 停止键已在主进行态条上：这里只留 48dp 占位，避免布局跳动。
-            showStopButton: false,
-            attachments: _pendingAttachments,
-            metaOf: _metaOf,
-            attachmentTokens:
-                _pendingAttachments.isEmpty ? null : _pendingAttachmentTokens,
-            // F44：附件预算按解析出的真实上限（此前仍按 32k，1M 端点下 32k 就红）。
-            // B33：附件行不再渲染上下文圆环，`window` 形参已从 ChatInputBar 删除。
-            tokenLimit: _contextWindow.tokens,
-            onRemoveAttachment: _removeAttachment,
-            onAddAttachments: _pickAttachments,
-            onPickScreenshots: _pickScreenshots,
-            onSend: _send,
-            onCancel: _cancel,
-          ),
-          // F36：输入框下方一行灰字免责声明。
-          Padding(
-            padding: const EdgeInsets.only(bottom: 2),
-            child: Text(
-              kAiContentDisclaimer,
-              key: const ValueKey('ai-content-disclaimer'),
-              style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
+          // ux-improvements §7：下方整个操作区与消息区同一阅读宽度。
+          centerConstrained(
+            context,
+            Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                // F21 第②阶段：全页唯一主进行态条——固定在消息流与输入栏之间，
+                // 不随消息滚走；停止键唯一在这里。
+                TurnActivityBar(
+                  phase: _phase,
+                  // B22：显式门控——回合结束后即使 phase 残留也不再显示进行中。
+                  active: _busy,
+                  completedSteps: _completedToolSteps,
+                  onStop: _busy ? _cancel : null,
+                ),
+                // ux-improvements §5.3：待确认提案托盘——胶囊行上方常驻，原地审批。
+                if (_pendingProposals.isNotEmpty)
+                  ProposalTray(
+                    proposals: _pendingProposals,
+                    busy: _proposalBusy,
+                    onApprove: _approveProposal,
+                    onReject: _rejectProposal,
+                    onApproveAll: _approveAllProposals,
+                    onRejectAll: _rejectAllProposals,
+                  ),
+                // F36 方案A：胶囊行（模型胶囊最左 + 思考强度胶囊 + 右侧上下文圆环）。
+                ReasoningPillRow(
+                  modelLabel: _modelLabel,
+                  onModelTap: _switchModel,
+                  reasoningText: reasoningPillText(_effectiveReasoning),
+                  reasoningActive: _effectiveReasoning != null,
+                  showReasoning: _reasoningSupported,
+                  onReasoningTap: _openReasoningPanel,
+                  // F40：有真实 usage 时圆环直接用 promptTokens，否则回退字符估算。
+                  usedTokens: _contextUsedTokens,
+                  // F41：上限来自解析层（手动配置 > 端点上报 > 模型表 > 32k 兜底）。
+                  limitTokens: _contextWindow.tokens,
+                  window: _contextWindow,
+                  usage: _usageForDisplay,
+                ),
+                // F03 Step2（2026-11-03）：草稿含图片时显示「单张成条 + 敏感信息离设备」提示。
+                if (_hasScreenshotAttachments) _buildScreenshotsHint(cs),
+                ChatInputBar(
+                  controller: _input,
+                  busy: _busy,
+                  // 停止键已在主进行态条上：这里只留 48dp 占位，避免布局跳动。
+                  showStopButton: false,
+                  attachments: _pendingAttachments,
+                  metaOf: _metaOf,
+                  attachmentTokens: _pendingAttachments.isEmpty
+                      ? null
+                      : _pendingAttachmentTokens,
+                  // F44：附件预算按解析出的真实上限（此前仍按 32k，1M 端点下 32k 就红）。
+                  // B33：附件行不再渲染上下文圆环，`window` 形参已从 ChatInputBar 删除。
+                  tokenLimit: _contextWindow.tokens,
+                  onRemoveAttachment: _removeAttachment,
+                  onAddAttachments: _pickAttachments,
+                  onPickScreenshots: _pickScreenshots,
+                  onSend: _send,
+                  onCancel: _cancel,
+                ),
+                // F36：输入框下方一行灰字免责声明。
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 2),
+                  child: Text(
+                    kAiContentDisclaimer,
+                    key: const ValueKey('ai-content-disclaimer'),
+                    style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
+                  ),
+                ),
+              ],
             ),
           ),
         ],
@@ -1285,14 +1524,36 @@ class _ChatPageState extends State<ChatPage> {
   }
 
   Widget _buildMessageList(ColorScheme cs) {
-    return ListView(
+    // ux-improvements §8（2026-12）：ListView → ListView.builder，
+    // 长对话不再一次性铺开全部历史条目的 element/render 树。
+    // 关键 key（'active-streaming-turn' 等）语义不变，与 B34 修复同路径。
+    final items = _buildHistoryItems(cs);
+    final showStreaming = _busy || _segments.isNotEmpty;
+    final showError = _errorText != null;
+    final itemCount =
+        items.length + (showStreaming ? 1 : 0) + (showError ? 1 : 0);
+    return ListView.builder(
       controller: _scroll,
       padding: const EdgeInsets.all(12),
-      children: [
-        ..._buildHistoryItems(cs),
-        if (_busy || _segments.isNotEmpty) _buildStreaming(cs),
-        if (_errorText != null) _buildError(cs),
-      ],
+      itemCount: itemCount,
+      // B34 语义保住：builder 模式下带 key 子树跨 index 移动时，
+      // 框架靠本回调找回新位置，活动流式区保持同一 element（不拆树重建）。
+      findChildIndexCallback: (key) {
+        final idx = items.indexWhere((w) => w.key == key);
+        if (idx >= 0) return idx;
+        if (showStreaming && key == const ValueKey('active-streaming-turn')) {
+          return items.length;
+        }
+        return null;
+      },
+      itemBuilder: (context, i) {
+        if (i < items.length) return items[i];
+        var j = i - items.length;
+        if (showStreaming && j == 0) return _buildStreaming(cs);
+        j--;
+        if (showError && j == 0) return _buildError(cs);
+        return const SizedBox.shrink();
+      },
     );
   }
 
@@ -1469,84 +1730,39 @@ class _ChatPageState extends State<ChatPage> {
     }
     return CollapsibleContent(
       fadeSurface: cs.surface,
-      child: _markdownView(m.content, cs),
+      // 2026-12：历史消息同样补围栏——被取消/出错的回合可能留下未闭合围栏，
+      // 显示层补齐（不落库），防触发 flutter_markdown 块收尾断言。
+      child: _markdownView(closeUnclosedFence(m.content), cs),
     );
   }
 
   /// 统一的 Markdown 渲染（F34：历史与流式共用同一套样式）。
   ///
-  /// B34（2026-11-22，task-22 rev5 方案）：流式正文可能停在「围栏已开、还没闭合」
-  /// 的中间态。该中间态下由我们的 FencedCodeBuilder 接管 pre，会让 flutter_markdown
-  /// 在块收尾自检（builder.dart:267 assert(_inlines.isEmpty)）失败，继发
-  /// sliver_multi_box_adaptor.dart:276。因此这里给流式调用一个 [useDefaultPre] 开关：
-  /// 未闭合期间交给上游默认 pre 渲染（同一 MarkdownBody、同一样式表、同一份数据，
-  /// 不补围栏、不跳 Markdown），围栏闭合后自动恢复既有自定义 pre。
-  /// 未闭合期间的可见差异（复制按钮暂缺、块高略变）已经用户批准。
+  /// 2026-12（用户定稿：容错增强）：交给 MarkdownBody 前**显示副本**先过容错——
+  /// 未闭合的围栏代码块补上 closing fence（历史消息走 [closeUnclosedFence]，
+  /// 流式正文走 [sanitizeStreamingMarkdown]，见调用处），因此全程可用
+  /// FencedCodeBuilder（常驻复制按钮），不再保留 B34 的「未闭合期间退回
+  /// 默认 pre」分支；落库原文绝不动。
   ///
   /// [keyIdentity] 只给流式正文用（传该文本段对象）：非空时给 MarkdownBody 一个
-  /// 「段身份 + pre 模式」的局部 key，使「默认 pre → 自定义 pre」切换时新建一份
-  /// MarkdownBody 状态，避免 didUpdateWidget→_parseMarkdown 复用旧 builder 再触发
-  /// builder.dart:267。历史消息不传 keyIdentity，保持无 key 的既有行为。
+  /// 「段身份」的局部 key，维持重建期间的稳定身份。
   Widget _markdownView(
     String data,
     ColorScheme cs, {
     bool selectable = true,
-    bool useDefaultPre = false,
     Object? keyIdentity,
   }) =>
       MarkdownBody(
-        key: keyIdentity == null
-            ? null
-            : ValueKey<Object>((keyIdentity, useDefaultPre)),
+        key: keyIdentity == null ? null : ValueKey<Object>(keyIdentity),
         data: data,
         selectable: selectable,
         softLineBreak: true,
         // F21 第③阶段：fenced code 横向滚动 + 常驻复制按钮（普通 markdown 不动）。
-        builders: useDefaultPre
-            ? const <String, MarkdownElementBuilder>{}
-            : <String, MarkdownElementBuilder>{"pre": FencedCodeBuilder(cs)},
+        builders: <String, MarkdownElementBuilder>{
+          "pre": FencedCodeBuilder(cs),
+        },
         styleSheet: _chatMarkdownSheet(cs),
       );
-
-  /// 流式正文里是否还有**未闭合的围栏代码块**（B34 / task-22 rev5）。
-  ///
-  /// 行级状态机，不做奇偶计数（计数会被行内反引号、语言标识、缩进代码块带偏）：
-  /// - 开栏：行首（至多 3 个空格缩进）连续 ≥3 个反引号或波浪号，其后允许语言标识；
-  /// - 闭栏：与开栏同字符、长度不短于开栏，且围栏之后只剩空白；
-  /// - 普通行、行内反引号、4 个及以上空格缩进的代码行都不算围栏。
-  /// 只用于选择渲染分支，不改数据、不补围栏。
-  bool _hasUnclosedFence(String text) {
-    String? openChar;
-    var openLength = 0;
-
-    for (final line in text.split('\n')) {
-      var i = 0;
-      var indent = 0;
-      while (i < line.length && line.codeUnitAt(i) == 0x20 && indent < 4) {
-        i += 1;
-        indent += 1;
-      }
-      if (indent > 3 || i >= line.length) continue;
-      final char = line[i];
-      if (char != '`' && char != '~') continue;
-      var run = 0;
-      while (i + run < line.length && line[i + run] == char) {
-        run += 1;
-      }
-      if (run < 3) continue;
-      final rest = line.substring(i + run);
-      if (openChar == null) {
-        openChar = char;
-        openLength = run;
-        continue;
-      }
-      if (char == openChar && run >= openLength && rest.trim().isEmpty) {
-        openChar = null;
-        openLength = 0;
-      }
-    }
-    return openChar != null;
-  }
 
   MarkdownStyleSheet _chatMarkdownSheet(ColorScheme cs) => MarkdownStyleSheet(
         p: TextStyle(fontSize: 16, height: 1.6, color: cs.onSurface),
@@ -1593,8 +1809,8 @@ class _ChatPageState extends State<ChatPage> {
       ..active = false
       ..endedAt = DateTime.fromMillisecondsSinceEpoch(m.createdAt)
       ..toolName = tool
-      ..summary = tool == null ? '工具回注' : toolDisplay(tool).$1
-      ..status = failed ? '未能理解，已跳过' : '已回注'
+      ..summary = tool == null ? '执行操作' : toolDisplay(tool).$1
+      ..status = failed ? '未能理解，已跳过' : kToolStatusDone
       ..failed = failed
       ..detail = detail
       ..expanded = _expandedToolMsgIds.contains(m.id);
@@ -1654,30 +1870,36 @@ class _ChatPageState extends State<ChatPage> {
     }
     final widgets = <Widget>[];
     if (isUser) {
-      // 用户消息：右对齐 pill；附件卡栈在 pill 下方独立成行
-      widgets.add(Align(
-        alignment: Alignment.centerRight,
-        child: GestureDetector(
-          onLongPress: () => _showMessageActions(m),
-          child: Container(
-            margin: const EdgeInsets.symmetric(vertical: 4),
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-            constraints: BoxConstraints(maxWidth: _pillMaxWidth(context)),
-            decoration: _userPillDecoration(cs),
-            child: m.content.isNotEmpty
-                ? _messageText(context, m, cs)
-                : const SizedBox.shrink(),
-          ),
-        ),
-      ));
-      if (m.attachments.isNotEmpty) {
+      // 用户消息：右对齐 pill；附件卡栈在 pill 下方独立成行。
+      // 2026-12（用户定稿）：空文本（纯附件消息）不渲染空气泡；
+      // 泡泡与附件卡栈之间留 6dp（原先紧贴，不美观）。
+      if (m.content.isNotEmpty) {
         widgets.add(Align(
           alignment: Alignment.centerRight,
-          child: ConstrainedBox(
-            constraints: BoxConstraints(maxWidth: _pillMaxWidth(context)),
-            child: AttachmentCardStack(
-              attachments: m.attachments,
-              metaOf: _metaOf,
+          child: GestureDetector(
+            onLongPress: () => _showMessageActions(m),
+            child: Container(
+              margin: const EdgeInsets.symmetric(vertical: 4),
+              padding:
+                  const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              constraints: BoxConstraints(maxWidth: _pillMaxWidth(context)),
+              decoration: _userPillDecoration(cs),
+              child: _messageText(context, m, cs),
+            ),
+          ),
+        ));
+      }
+      if (m.attachments.isNotEmpty) {
+        widgets.add(Padding(
+          padding: EdgeInsets.only(top: m.content.isNotEmpty ? 6 : 0),
+          child: Align(
+            alignment: Alignment.centerRight,
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: _pillMaxWidth(context)),
+              child: AttachmentCardStack(
+                attachments: m.attachments,
+                metaOf: _metaOf,
+              ),
             ),
           ),
         ));
@@ -1709,39 +1931,10 @@ class _ChatPageState extends State<ChatPage> {
         ),
       ));
     }
-    // 提案卡片内联：挂在产出它们的 assistant 消息后面。
-    // F32：同批多条提案默认折叠成一行摘要（列表可长达十几条），点开才逐条看。
-    // F32 修正：只把 pending 当「待确认提案」；已应用/已拒绝的批次不再内联成卡片，
-    // 否则会出现「库内 pending=0、界面却写 16 条待确认」的口径错乱。
-    final proposals = (_proposalsByBatch[m.id] ?? const <ChangeProposal>[])
-        .where((p) => p.status == ProposalStatus.pending)
-        .toList();
-    if (proposals.isNotEmpty) {
-      if (proposals.length == 1) {
-        widgets.add(_buildProposalCard(proposals.first));
-      } else {
-        final tools = proposals.map((p) => p.tool).toSet().toList();
-        final label = tools.length == 1 ? tools.first : '${tools.length} 类操作';
-        widgets.add(ProcessSection(
-          summary: '待确认提案 · ${proposals.length} 条（$label）',
-          children: [for (final p in proposals) _buildProposalCard(p)],
-        ));
-      }
-    }
+    // 2026-12 ux-improvements §5.3：待确认提案不再内联在消息流
+    // （会随滚动流走、审批还要跳页），统一收进输入区上方的
+    // ProposalTray 原地审批；F32 内联卡片口径废止。
     return widgets;
-  }
-
-  Widget _buildProposalCard(ChangeProposal p) {
-    return ProposalCard(
-      proposal: p,
-      density: ProposalCardDensity.compact,
-      onGoToApprovals: () async {
-        await Navigator.of(context).push(
-          MaterialPageRoute(builder: (_) => const ApprovalsPage()),
-        );
-        await _reload();
-      },
-    );
   }
 
   /// 流式区：按分段渲染——思考块/工具块（状态 + 可展开收起）、
@@ -1773,11 +1966,12 @@ class _ChatPageState extends State<ChatPage> {
           ),
         SingleSegment(:final segment) => switch (segment.kind) {
             // F34：生成中的正文也走 Markdown 渲染（原先纯文本，会出现裸 ** 星号）。
+            // 2026-12 容错增强：显示副本先过 sanitize（补齐未闭合围栏/行内标记），
+            // 全程 FencedCodeBuilder，不再退回默认 pre。
             ChatStreamSegmentKind.text => _markdownView(
-              segment.text,
+              sanitizeStreamingMarkdown(segment.text),
               cs,
               selectable: false,
-              useDefaultPre: _hasUnclosedFence(segment.text),
               keyIdentity: segment,
             ),
             ChatStreamSegmentKind.thinking => ThinkingBlock(

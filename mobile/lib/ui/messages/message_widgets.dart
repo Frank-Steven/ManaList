@@ -371,11 +371,13 @@ class _SwipeActionRowState extends State<SwipeActionRow>
 }
 
 /// 消息卡片（v2.4 卡片化；v2.6 去颜色化；2026-11-01 第三批重构版式）：
-/// 左侧标记 + 标题（群名/发送者）/正文（主视觉，最多 3 行）/来源脚注
+/// 标题（群名/发送者）/正文（主视觉，最多 3 行）/来源脚注
 /// （应用图标在分组吸顶头，不逐卡重复）+ 右侧时间。圆角 14、多选选中
-/// 主色描边。标记规则（v2.6）：绑定任务的消息显示其任务优先级色点
-/// （+ 任务角标）；未绑定 = 空心圆点；垃圾 = 灰色消息块 + 标题划线。
-/// 关联任务已完成的消息标题划线变淡。
+/// 主色描边。垃圾 = 灰色消息块 + 标题划线；关联任务已完成的消息标题划线变淡。
+///
+/// 2026-12（用户定稿）：左侧的圆圈标记（空心圆点/任务色点+角标）删除；
+/// 关联任务改为**左下角横排色点**——一个任务一个圆点，颜色 = 该任务优先级
+/// （红 important / 黄 normal / 绿 minor），全部完成时圆点降灰。
 class MessageTile extends StatefulWidget {
   final Message message;
   final bool selecting;
@@ -396,10 +398,9 @@ class MessageTile extends StatefulWidget {
   /// 关联任务已完成（v2.4「已完成」筛选）：标题划线降色。
   final bool linkedTaskDone;
 
-  /// 关联任务的优先级（v2.6：绑定任务的消息标记显示任务优先级色点）。
-  final String? linkedTaskPriority;
-  /// 关联任务数量（N1 多对多）：>1 时标记处显示数量角标。
-  final int linkedTaskCount;
+  /// 全部关联任务的优先级（2026-12 用户定稿：左下角横排色点，
+  /// 一个任务一个圆点；空列表 = 无关联任务，不渲染点行）。
+  final List<String> linkedTaskPriorities;
 
   final VoidCallback? onTap;
   final VoidCallback? onLongPress;
@@ -414,8 +415,7 @@ class MessageTile extends StatefulWidget {
     this.actions = const [],
     this.embedded = false,
     this.linkedTaskDone = false,
-    this.linkedTaskPriority,
-    this.linkedTaskCount = 0,
+    this.linkedTaskPriorities = const [],
     this.onTap,
     this.onLongPress,
   });
@@ -432,57 +432,34 @@ class _MessageTileState extends State<MessageTile> {
     widget.onTap?.call();
   }
 
-  Widget _marker(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    // v2.6：只有绑定任务的消息才显示颜色（其任务优先级色点）；其余空心圆点。
-    // N1：一条消息可能关联多个任务，>1 时右下角改成数量角标。
-    final taskPriority =
-        widget.linkedTaskCount == 0 ? null : widget.linkedTaskPriority;
-    final Widget dot = taskPriority == null
-        ? Container(
-            width: 14,
-            height: 14,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              border: Border.all(color: cs.outline, width: 1.5),
-            ),
-          )
-        : Container(
-            width: 14,
-            height: 14,
-            decoration: BoxDecoration(
+  /// 左下角横排的关联任务色点（2026-12 用户定稿）：一个任务一个圆点，
+  /// 颜色 = 任务优先级；全部完成时统一降灰。最多显示 8 个，超出「+N」。
+  Widget _linkedTaskDots(ColorScheme cs) {
+    final priorities = widget.linkedTaskPriorities;
+    const maxDots = 8;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      key: const ValueKey('linked-task-dots'),
+      children: [
+        for (final p in priorities.take(maxDots))
+          Padding(
+            padding: const EdgeInsets.only(right: 4),
+            child: Container(
+              key: const ValueKey('linked-task-dot'),
+              width: 8,
+              height: 8,
+              decoration: BoxDecoration(
                 shape: BoxShape.circle,
-                color: taskPriorityDotColor(taskPriority)),
-          );
-    if (widget.linkedTaskCount == 0) return dot;
-    final Widget badge = widget.linkedTaskCount > 1
-        ? Container(
-            padding: const EdgeInsets.symmetric(horizontal: 3),
-            decoration: BoxDecoration(
-              color: cs.primary,
-              borderRadius: BorderRadius.circular(6),
+                color: widget.linkedTaskDone
+                    ? cs.outline
+                    : taskPriorityDotColor(p),
+              ),
             ),
-            child: Text(
-              '${widget.linkedTaskCount}',
-              style: TextStyle(
-                  fontSize: 10,
-                  height: 1.2,
-                  color: cs.onPrimary,
-                  fontWeight: FontWeight.w600),
-            ),
-          )
-        : Icon(Icons.task_alt,
-            size: 12,
-            color: widget.linkedTaskDone ? cs.outline : cs.primary);
-    return SizedBox(
-      width: 22,
-      height: 20,
-      child: Stack(
-        children: [
-          Positioned(left: 0, top: 0, child: dot),
-          Positioned(right: 0, bottom: 0, child: badge),
-        ],
-      ),
+          ),
+        if (priorities.length > maxDots)
+          Text('+${priorities.length - maxDots}',
+              style: TextStyle(fontSize: 10, color: cs.onSurfaceVariant)),
+      ],
     );
   }
 
@@ -542,11 +519,6 @@ class _MessageTileState extends State<MessageTile> {
                   color: widget.selected ? cs.primary : cs.outline,
                 ),
               ),
-            Padding(
-              padding: const EdgeInsets.only(top: 1),
-              child: _marker(context),
-            ),
-            const SizedBox(width: 10),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -594,6 +566,11 @@ class _MessageTileState extends State<MessageTile> {
                       overflow: TextOverflow.ellipsis,
                       style: sourceStyle,
                     ),
+                  ],
+                  // 2026-12（用户定稿）：关联任务 = 左下角横排色点（替代原左侧圆圈标记）
+                  if (widget.linkedTaskPriorities.isNotEmpty) ...[
+                    const SizedBox(height: 4),
+                    _linkedTaskDots(cs),
                   ],
                 ],
               ),

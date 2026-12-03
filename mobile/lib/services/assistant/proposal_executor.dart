@@ -8,6 +8,7 @@ import '../app_log.dart';
 import '../crdt.dart';
 import '../database.dart';
 import '../undo_service.dart';
+import 'attachment_expansion.dart' as expansion;
 import 'models.dart';
 import 'proposal_service.dart';
 import 'tool_spec.dart';
@@ -69,6 +70,8 @@ class ProposalExecutor {
       return const ProposalExecution(
           false, '提案已被其它执行者接管（状态已变更），本次不重复执行');
     }
+    // pending→approved 也是状态变化（2026-12 状态根治：全局通知，下同）
+    ProposalService.instance.notifyProposalsChanged();
     // R03③（task-110）：执行 + 收尾共用一条路径（approve 与 recover 都走这里）
     return _runApproved(proposal);
   }
@@ -99,6 +102,7 @@ class ProposalExecutor {
       final exec = ProposalExecution(false, supersededReason);
       await db.completeProposal(proposalId, ProposalStatus.superseded,
           resultMessage: _resultMessage(proposal, exec));
+      ProposalService.instance.notifyProposalsChanged();
       return exec;
     }
 
@@ -129,6 +133,7 @@ class ProposalExecutor {
         undo: () => undoApplied(proposalId),
       );
     }
+    ProposalService.instance.notifyProposalsChanged();
     return exec;
   }
 
@@ -143,6 +148,7 @@ class ProposalExecutor {
       resultMessage: _resultMessage(proposal, exec),
       conversationId: proposal.conversationId,
     );
+    ProposalService.instance.notifyProposalsChanged();
     return exec;
   }
 
@@ -184,6 +190,7 @@ class ProposalExecutor {
             resultMessage: await _resultForRecovery(proposal, exec),
             conversationId: proposal.conversationId,
           );
+          ProposalService.instance.notifyProposalsChanged();
           continue;
         }
         await _runApproved(proposal);
@@ -303,12 +310,17 @@ class ProposalExecutor {
       status: ProposalStatus.pending,
       createdAt: proposal.createdAt,
     ));
+    ProposalService.instance.notifyProposalsChanged();
     return true;
   }
 
   /// 拒绝一条 pending 提案。
-  Future<bool> reject(String proposalId) =>
-      AppDatabase.instance.transitionProposal(proposalId, ProposalStatus.rejected);
+  Future<bool> reject(String proposalId) async {
+    final ok = await AppDatabase.instance
+        .transitionProposal(proposalId, ProposalStatus.rejected);
+    if (ok) ProposalService.instance.notifyProposalsChanged();
+    return ok;
+  }
 
   /// 撤销一条已应用（applied）的提案：按 `_undo` 快照投递逆 op
   /// （逆操作进 op_log，actor=user——撤销动作由人触发，crdt.md §5），
@@ -327,7 +339,9 @@ class ProposalExecutor {
     } catch (_) {
       return false;
     }
-    return db.transitionProposal(proposalId, ProposalStatus.pending);
+    final ok = await db.transitionProposal(proposalId, ProposalStatus.pending);
+    if (ok) ProposalService.instance.notifyProposalsChanged();
+    return ok;
   }
 
   /// 权限边界（details §2.3，与校验分离双保险）：已归档任务拒绝 update/delete。
@@ -370,12 +384,19 @@ class ProposalExecutor {
           startAt: _parseLocalMs(args['startAt']),
           endAt: _parseLocalMs(args['endAt']),
           priority: args['priority'] as String? ?? TaskPriority.normal,
-          parentId: args['parentId'] as String?,
+          remindKind:
+              args['remindKind'] as String? ?? TaskRemindKind.notification,
           status: TaskStatus.active,
           createdAt: now,
           updatedAt: now,
         );
         await db.insertTask(task);
+        // v18：dependsOn 依赖列表 → 依赖边（校验已保证存在；新任务不可能成环，
+        // 但 addTaskDependency 自带防御，失败边静默跳过不阻塞创建）。
+        for (final depId
+            in (args['dependsOn'] as List?)?.cast<String>() ?? const <String>[]) {
+          await db.addTaskDependency(task.id, depId, actor: actor);
+        }
         return (
           ProposalExecution(true, '已创建任务「${task.title}」（${task.id}）'),
           {'op': 'task.delete', 'taskId': task.id},
@@ -402,6 +423,9 @@ class ProposalExecutor {
         }
         if (args.containsKey('priority')) {
           next = next.copyWith(priority: args['priority'] as String);
+        }
+        if (args.containsKey('remindKind')) {
+          next = next.copyWith(remindKind: args['remindKind'] as String);
         }
         if (args.containsKey('status')) {
           next = next.copyWith(status: args['status'] as String);
@@ -680,6 +704,30 @@ class ProposalExecutor {
         }
         if (hits.isEmpty) return '库中没有匹配「${args['query']}」的内容';
         return hits.take(20).join('\n');
+
+      case ToolNames.attachmentRead:
+        // 2026-12（用户定稿③）：历史附件主动访问。文本类内容复用
+        // attachment_expansion 的同一份展开逻辑（与当轮附件上下文一致）；
+        // 图片走文本通道带不回图像——回合层会在下一轮请求把内联图像
+        // 补进附件上下文（vision 模型），这里先给明确的文字说明。
+        final type = args['type'] as String;
+        final id = args['id'] as String;
+        if (type == ChatAttachmentType.file) {
+          final file = await db.getFileById(id);
+          if (file != null && (file.mimeType ?? '').startsWith('image/')) {
+            return '[#file:${file.name}]（${file.mimeType}）\n'
+                '图片附件：图像内容将随下一轮请求以图像形式提供'
+                '（若当前模型不支持图像输入，则无法查看图片本身）。';
+          }
+        }
+        final expanded = await expansion.expandAttachments(
+            db, [ChatAttachment(type: type, id: id)]);
+        if (expanded.isEmpty) return '附件不存在或已被删除: $type/$id';
+        return expanded.first.content ?? '（无法读取该附件内容）';
+
+      case ToolNames.toolDescribe:
+        // 渐进披露入口（2026-12）：不查库，直接回说明书文本。
+        return describeToolText(args['name'] as String);
 
       default:
         return '未知只读工具: $tool';

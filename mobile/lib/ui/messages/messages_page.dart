@@ -35,13 +35,9 @@ import '../shared/skeleton_list.dart';
 class MessagesPage extends StatefulWidget {
   const MessagesPage({
     super.key,
-    this.onSelectionChanged,
     this.pickMode = false,
     this.pickController,
   });
-
-  /// 多选态变化回调：库页容器用来在多选时隐藏 FAB（避免遮挡底部操作条）。
-  final ValueChanged<bool>? onSelectionChanged;
 
   /// 附件选择模式（2026-11-01）：复用本页的多选/筛选器/分类展开，
   /// 选择状态写入 [pickController]（跨分区累积），底部操作条由
@@ -190,7 +186,6 @@ class MessagesPageState extends State<MessagesPage> {
           }
         }
       }
-      widget.onSelectionChanged?.call(_selecting);
       // F1（ux-fixes-2026-11 §1.2-5）：首屏组头图标批量预热
       unawaited(
           AppIconService.instance.prewarm(_sources.map((s) => s.packageName)));
@@ -269,12 +264,12 @@ class MessagesPageState extends State<MessagesPage> {
       linkedTaskCount: _linkedTaskIds(m).length,
       linkedAllDone: _isLinkedDone(m));
 
-  /// 主关联任务的优先级（决定消息卡色点）。
-  String? _linkedTaskPriority(Message m) {
-    final ids = _linkedTaskIds(m);
-    if (ids.isEmpty) return null;
-    return _tasksById[ids.first]?.priority;
-  }
+  /// 全部关联任务的优先级（2026-12 用户定稿：消息条左下角横排色点，
+  /// 一个任务一个圆点）。任务对象缺失（未加载/已删除）的 id 跳过。
+  List<String> _linkedTaskPriorities(Message m) => [
+        for (final id in _linkedTaskIds(m))
+          if (_tasksById[id]?.priority case final p?) p,
+      ];
 
   // 分组结果缓存（2026-10-20 性能）：原来每次 setState（多选一行、折叠、切 chip）
   // 都重跑「全量过滤 + 分组 List 分配」；500 条时每帧都是 O(n) 分配。
@@ -444,9 +439,6 @@ class MessagesPageState extends State<MessagesPage> {
     );
     final task = result?.task;
     if (task == null) return;
-    if (result!.parentExpanded != null) {
-      await _db.updateTask(result.parentExpanded!);
-    }
     await _db.insertTask(task);
     // 消息 ↔ 任务关联落为对象级锚点（只落 task_anchors 表，不动正文）
     final anchorResult = await AnchorService.instance.insertAnchor(
@@ -454,7 +446,6 @@ class MessagesPageState extends State<MessagesPage> {
         targetType: AnchorTargetType.message,
         targetId: msg.id);
     final anchorId = anchorResult.anchor?.id;
-    final parentBefore = result.parentBefore;
     UndoService.instance.register(
       label: '已创建任务',
       undo: () async {
@@ -462,7 +453,6 @@ class MessagesPageState extends State<MessagesPage> {
           await AnchorService.instance.removeAnchor(anchorId);
         }
         await _db.deleteTasks([task.id]);
-        if (parentBefore != null) await _db.updateTask(parentBefore);
       },
     );
     if (!mounted) return;
@@ -470,13 +460,9 @@ class MessagesPageState extends State<MessagesPage> {
     await reload();
   }
 
-  /// 取消选中消息各自关联的任务（删除任务并清除链接）；撤销整体回滚。
-  /// 删父任务前先把其子任务升级为普通任务（parent_id 置空），
-  /// 与删除合并为同一个复合撤销（设计 §7）。
-  /// 取消选中消息各自关联的**全部**任务（v8：一条消息可被多个锚点连接）。
-  /// 删父任务前先把其子任务升级为普通任务（parent_id 置空），与删除合并为同一复合撤销。
-  /// deleteTasks 会先残迹化锚点（正文 marker 变 [任务:标题] 纯文本）；
-  /// 删除前快照锚点行 + 受影响正文原文，撤销时整体复原（marker 精确回写）。
+  /// 取消选中消息各自关联的**全部**任务（v8：一条消息可被多个锚点连接）；
+  /// 撤销整体回滚。v18 起依赖边随删除级联清除（deleteTasks 事务内）；
+  /// 删除前完整快照锚点行 + 依赖边，撤销时整体复原。
   Future<void> _deleteLinkedTasks(List<Message> targets) async {
     // (消息, 该消息锚点连接的任务列表)
     final pairs = <(Message, List<Task>)>[];
@@ -489,22 +475,11 @@ class MessagesPageState extends State<MessagesPage> {
       }
       pairs.add((m, tasks));
     }
-    final childrenOf = <String, List<Task>>{};
-    for (final (_, tasks) in pairs) {
-      for (final t in tasks) {
-        final children = await _db.getChildTasks(t.id);
-        if (children.isEmpty) continue;
-        childrenOf[t.id] = children;
-        for (final c in children) {
-          await _db.updateTask(c.copyWith(parentId: () => null));
-        }
-      }
-    }
     final allIds = [
       for (final (_, tasks) in pairs)
         for (final t in tasks) t.id,
     ];
-    // 删除前完整快照：锚点行 + 受影响正文原文（撤销整体复原）。
+    // 删除前完整快照：锚点行 + 依赖边（撤销整体复原）。
     final snapshot = await _db.snapshotTaskDeletion(allIds);
     if (allIds.isNotEmpty) await _db.deleteTasks(allIds);
     UndoService.instance.register(
@@ -516,11 +491,6 @@ class MessagesPageState extends State<MessagesPage> {
           }
         }
         await _db.restoreTaskDeletionSnapshot(snapshot);
-        for (final children in childrenOf.values) {
-          for (final c in children) {
-            await _db.updateTask(c);
-          }
-        }
       },
     );
   }
@@ -618,10 +588,9 @@ class MessagesPageState extends State<MessagesPage> {
   /// 只包一层 ScaffoldMessenger 而不传 messenger 等于没修（真机复现过）。
   /// SnackBar 4 秒与 UndoService 10 秒均不改。
   void _showUndo(String label) {
-    // aboveFab:true —— 本页多选时右下角有 FAB，提示需浮在 FAB 上方，
-    // 否则真机上「撤销」中心会被 FAB 覆盖、tap 打不到（task-86 复现）。
+    // 2026-12 ux-improvements §1：库页分区 FAB 已移除，aboveFab 抬高不再必要。
     showUndoSnackBar(context, label,
-        onUndone: reload, messenger: _messengerKey.currentState, aboveFab: true);
+        onUndone: reload, messenger: _messengerKey.currentState);
   }
 
   // ---- 多选模式 ----
@@ -661,7 +630,6 @@ class MessagesPageState extends State<MessagesPage> {
       if (!_selected.remove(m.id)) _selected.add(m.id);
       if (_selected.isEmpty) _selecting = false;
     });
-    widget.onSelectionChanged?.call(_selecting);
   }
 
   void _exitSelection() {
@@ -675,7 +643,6 @@ class MessagesPageState extends State<MessagesPage> {
       _selecting = false;
       _selected.clear();
     });
-    widget.onSelectionChanged?.call(false);
   }
 
   Future<void> _runBatch(Future<void> Function(List<Message>) op) async {
@@ -810,6 +777,10 @@ class MessagesPageState extends State<MessagesPage> {
 
   Widget _buildFilterRow(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    // 间距口径（2026-12）：整行任意相邻两个**视觉元素**的间隔统一为 12px。
+    // 圆形 _IconChip 命中区 48、视觉 36 → 左右各带 6px 透明区，
+    // 因此圆钮之间不再叠加 Padding（6+6=12）；分隔线/时间胶囊这类
+    // 视觉即边界的元素用 Padding 补齐到 12。
     return SizedBox(
       height: 48,
       child: ListView(
@@ -818,31 +789,29 @@ class MessagesPageState extends State<MessagesPage> {
         children: [
           for (final key in kDisplayGroupOrder)
             Center(
-              child: Padding(
-                padding: const EdgeInsets.only(right: 8),
-                // 纯图标筛选（2026-11-01 第三批）：文字收进 Tooltip
-                child: _IconChip(
-                  tooltip: messageGroupLabel(key),
-                  selected: _groupFilter.contains(key),
-                  onTap: () {
-                    // F3 §3.1-4：选择切换 = 轻振
-                    HapticFeedback.selectionClick();
-                    setState(() {
-                      if (_groupFilter.contains(key)) {
-                        _groupFilter.remove(key);
-                      } else {
-                        _groupFilter.add(key);
-                      }
-                    });
-                  },
-                  child: Icon(messageGroupIcon(key), size: 18),
-                ),
+              // 纯图标筛选（2026-11-01 第三批）：文字收进 Tooltip
+              child: _IconChip(
+                tooltip: messageGroupLabel(key),
+                selected: _groupFilter.contains(key),
+                onTap: () {
+                  // F3 §3.1-4：选择切换 = 轻振
+                  HapticFeedback.selectionClick();
+                  setState(() {
+                    if (_groupFilter.contains(key)) {
+                      _groupFilter.remove(key);
+                    } else {
+                      _groupFilter.add(key);
+                    }
+                  });
+                },
+                child: Icon(messageGroupIcon(key), size: 18),
               ),
             ),
           if (_sources.isNotEmpty)
             Center(
+              // 左 6：与前一个圆钮的透明区凑成 12；右 12：到应用胶囊的视觉边界
               child: Padding(
-                padding: const EdgeInsets.only(right: 8),
+                padding: const EdgeInsets.only(left: 6, right: 12),
                 child:
                     Container(width: 1, height: 24, color: cs.outlineVariant),
               ),
@@ -852,8 +821,9 @@ class MessagesPageState extends State<MessagesPage> {
           if (_sources.isNotEmpty) _buildAppFilterButton(cs),
           // F18：时间范围筛选（未激活 = 日历+文字；激活 = MM/dd-MM/dd + ✕）
           Center(
+            // 左 6：与应用胶囊的右 6 凑成 12；无应用筛选时与圆钮透明区凑成 12
             child: Padding(
-              padding: const EdgeInsets.only(right: 8),
+              padding: const EdgeInsets.only(left: 6, right: 12),
               child: _TimeFilterChip(
                 range: _timeRange,
                 onTap: _showTimeRangeSheet,
@@ -877,7 +847,8 @@ class MessagesPageState extends State<MessagesPage> {
         .toList();
     return Center(
       child: Padding(
-        padding: const EdgeInsets.only(right: 8),
+        // 右 6：与时间胶囊的左 6 凑成统一的 12px 视觉间隔
+        padding: const EdgeInsets.only(right: 6),
         child: _IconChip(
           tooltip: active ? '已选 ${_appFilter.length} 个应用' : '按应用筛选',
           selected: active,
@@ -1179,8 +1150,7 @@ class MessagesPageState extends State<MessagesPage> {
       swipeEnabled: !pickUI,
       embedded: embedded,
       linkedTaskDone: _isLinkedDone(m),
-      linkedTaskPriority: _linkedTaskPriority(m),
-      linkedTaskCount: _linkedTaskIds(m).length,
+      linkedTaskPriorities: _linkedTaskPriorities(m),
       actions: pickUI ? const [] : _actionsFor(m),
       startActions: pickUI ? const [] : _startActionsFor(m),
       onTap: () {
@@ -1199,7 +1169,6 @@ class MessagesPageState extends State<MessagesPage> {
                   _selecting = true;
                   _selected.add(m.id);
                 });
-                widget.onSelectionChanged?.call(true);
               }
             },
     );
@@ -1228,7 +1197,6 @@ class MessagesPageState extends State<MessagesPage> {
         _selected.addAll(msgs.map((m) => m.id));
       }
     });
-    widget.onSelectionChanged?.call(_selecting);
   }
 
   /// 组头的三态勾选（0 无 / 1 部分 / 2 全部）。
@@ -1246,7 +1214,6 @@ class MessagesPageState extends State<MessagesPage> {
       _selecting = true;
       _selected.addAll(msgs.map((m) => m.id));
     });
-    widget.onSelectionChanged?.call(true);
   }
 
   /// 分组分页（2026-11-01）：每组首屏 [kGroupPageInitial] 条，

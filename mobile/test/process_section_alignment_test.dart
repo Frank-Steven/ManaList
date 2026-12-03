@@ -12,7 +12,7 @@ void main() {
       ..active = false
       ..summary = "列出任务"
       ..detail = "返回 50 条"
-      ..status = "已回注";
+      ..status = "已完成";
 
     await tester.pumpWidget(MaterialApp(
       home: Scaffold(

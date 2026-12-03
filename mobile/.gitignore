@@ -46,3 +46,6 @@ app.*.map.json
 
 # Widget Preview related
 .widget_preview/
+
+# 评估跑分产物（tool/agent_eval.dart 生成，不入库）
+tool/eval_results_*.json

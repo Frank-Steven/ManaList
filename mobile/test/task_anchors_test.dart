@@ -60,6 +60,7 @@ Future<void> createBaseTables(Database db) async {
       is_annual INTEGER NOT NULL DEFAULT 0,
       source_message_id TEXT,
       status TEXT NOT NULL DEFAULT 'active',
+      remind_kind TEXT NOT NULL DEFAULT 'notification',
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL,
       parent_id TEXT
@@ -72,6 +73,8 @@ Future<void> createBaseTables(Database db) async {
   await createV8Tables(db);
   // v12：写路径（任务/优先级/锚点/笔记内容）双写 op_log
   await createOpLogTable(db);
+  // v18：任务依赖表（deleteTasks / 删除快照会查它）
+  await createTaskDependenciesTable(db);
 }
 
 Future<void> insertMessage(Database db, String id, String body) =>
