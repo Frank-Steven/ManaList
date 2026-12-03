@@ -388,6 +388,25 @@ class ProposalService {
         }
         return null;
 
+      case ToolNames.attachmentRead:
+        if (_reqString(args, 'id') != null) return _reqString(args, 'id');
+        final type = args['type'];
+        if (!{
+          ChatAttachmentType.note,
+          ChatAttachmentType.message,
+          ChatAttachmentType.file
+        }.contains(type)) {
+          return 'type 须为 note|message|file';
+        }
+        final id = args['id'] as String;
+        final exists = switch (type) {
+          ChatAttachmentType.note => await db.getNoteById(id) != null,
+          ChatAttachmentType.message => await db.getMessageById(id) != null,
+          _ => await db.getFileById(id) != null,
+        };
+        if (!exists) return '附件不存在或已被删除: $type/$id';
+        return null;
+
       case ToolNames.anchorCreate:
         final targetType = args['targetType'];
         if (!{

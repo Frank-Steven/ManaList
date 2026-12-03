@@ -115,9 +115,9 @@ void main() {
     expect(chip.onDeleted, isNotNull, reason: '非图片 chip 删除按钮必须保留');
   });
 
-  testWidgets('有图片草稿时输入框提示「可留空直接发送」', (tester) async {
+  testWidgets('有附件草稿时输入框提示「可留空直接发送」（2026-12 任何附件均可）', (tester) async {
     await tester.pumpWidget(harness(atts: const [imageAtt], onRemove: (_) {}));
-    expect(find.text('可留空：直接发送这些截图'), findsOneWidget);
+    expect(find.text('可留空：直接发送附件'), findsOneWidget);
   });
 
   // B33（用户定稿）：附件行只放附件 chip，不要放上下文圆环等其它控件。
@@ -137,8 +137,11 @@ void main() {
         reason: '附件行不再出现百分比文案');
   });
 
-  testWidgets('无图片草稿时保持原文案', (tester) async {
+  testWidgets('非图片附件（笔记）同样提示可留空发送；空草稿保持原文案', (tester) async {
+    // 2026-12（用户定稿）：允许单独发送任何附件，hint 不再区分图片与否
     await tester.pumpWidget(harness(atts: const [noteAtt], onRemove: (_) {}));
+    expect(find.text('可留空：直接发送附件'), findsOneWidget);
+    await tester.pumpWidget(harness(atts: const [], onRemove: (_) {}));
     expect(find.text('和助理说点什么…'), findsOneWidget);
   });
 }

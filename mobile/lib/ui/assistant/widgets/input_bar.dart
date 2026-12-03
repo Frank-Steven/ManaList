@@ -201,8 +201,6 @@ class _ChatInputBarState extends State<ChatInputBar> {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final hasImageDraft =
-        widget.attachments.any((a) => isPreviewableImage(widget.metaOf(a)));
     return SafeArea(
       top: false,
       child: Padding(
@@ -249,10 +247,10 @@ class _ChatInputBarState extends State<ChatInputBar> {
                             minLines: 1,
                             maxLines: 4,
                             decoration: InputDecoration(
-                              // F03：有截图草稿时可留空直接发（默认指令见
-                              // chat_page.outgoingTextFor），否则维持原文案。
-                              hintText: hasImageDraft
-                                  ? '可留空：直接发送这些截图'
+                              // 2026-12：有附件草稿即可留空直接发（不再注入
+                              // 默认话语，见 chat_page.outgoingTextFor）。
+                              hintText: widget.attachments.isNotEmpty
+                                  ? '可留空：直接发送附件'
                                   : '和助理说点什么…', // F30：缩短hint避免折行
                               isDense: true,
                               border: InputBorder.none,

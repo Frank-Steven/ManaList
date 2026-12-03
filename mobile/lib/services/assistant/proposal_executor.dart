@@ -8,6 +8,7 @@ import '../app_log.dart';
 import '../crdt.dart';
 import '../database.dart';
 import '../undo_service.dart';
+import 'attachment_expansion.dart' as expansion;
 import 'models.dart';
 import 'proposal_service.dart';
 import 'tool_spec.dart';
@@ -698,6 +699,26 @@ class ProposalExecutor {
         }
         if (hits.isEmpty) return '库中没有匹配「${args['query']}」的内容';
         return hits.take(20).join('\n');
+
+      case ToolNames.attachmentRead:
+        // 2026-12（用户定稿③）：历史附件主动访问。文本类内容复用
+        // attachment_expansion 的同一份展开逻辑（与当轮附件上下文一致）；
+        // 图片走文本通道带不回图像——回合层会在下一轮请求把内联图像
+        // 补进附件上下文（vision 模型），这里先给明确的文字说明。
+        final type = args['type'] as String;
+        final id = args['id'] as String;
+        if (type == ChatAttachmentType.file) {
+          final file = await db.getFileById(id);
+          if (file != null && (file.mimeType ?? '').startsWith('image/')) {
+            return '[#file:${file.name}]（${file.mimeType}）\n'
+                '图片附件：图像内容将随下一轮请求以图像形式提供'
+                '（若当前模型不支持图像输入，则无法查看图片本身）。';
+          }
+        }
+        final expanded = await expansion.expandAttachments(
+            db, [ChatAttachment(type: type, id: id)]);
+        if (expanded.isEmpty) return '附件不存在或已被删除: $type/$id';
+        return expanded.first.content ?? '（无法读取该附件内容）';
 
       default:
         return '未知只读工具: $tool';

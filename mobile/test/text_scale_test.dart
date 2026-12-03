@@ -65,7 +65,9 @@ void main() {
         createdAt: 1000,
       );
       await tester.pumpWidget(scaled(const Column(children: [
-        MessageTile(message: message, linkedTaskCount: 3),
+        MessageTile(
+            message: message,
+            linkedTaskPriorities: ['normal', 'important', 'minor']),
       ])));
       await tester.pump();
       expect(tester.takeException(), isNull);

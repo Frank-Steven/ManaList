@@ -295,10 +295,14 @@ export function createServer(opts: ServerOptions): http.Server {
           return sendJson(res, 400, { error: `未知模型配置: ${modelId}` });
         }
 
-        // 同一模型后端串行（本地推理进程扛不住并发），不同后端并行
+        // 同一模型后端默认串行（本地单槽推理进程扛不住并发），不同后端并行；
+        // 2026-12：模型配置 maxConcurrent > 1 时按配置放行多会话并发。
         let releaseSlot: (() => void) | null = null;
         try {
-          releaseSlot = await gates.acquireSlot(modelId);
+          releaseSlot = await gates.acquireSlot(
+            modelId,
+            opts.models.modelFor(modelId)?.maxConcurrent,
+          );
         } catch (e) {
           if (e instanceof GateBusyError) {
             res.setHeader("Retry-After", "5");

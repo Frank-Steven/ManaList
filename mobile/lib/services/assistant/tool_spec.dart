@@ -44,6 +44,7 @@ class ToolNames {
   static const anchorCreate = 'anchor.create';
   static const anchorRemove = 'anchor.remove';
   static const librarySearch = 'library.search';
+  static const attachmentRead = 'attachment.read';
   static const messageSetPriority = 'message.set_priority';
   static const inboxTriage = 'inbox.triage';
 }
@@ -137,6 +138,19 @@ const List<ToolSpec> kToolSpecs = [
     paramsDoc: 'query(必填); types: ["note","message","file"] 子集(可选, 默认全部)',
     example: '{"tool":"library.search","args":{"query":"报销"}}',
   ),
+  // 2026-12（用户定稿③）：历史附件的主动访问——对话里带附件的消息会以
+  // 「[附件] type「名字」(type=…, id=…)」形式声明，模型按需调用本工具
+  // 读取内容，不再依赖当轮被动灌输。
+  ToolSpec(
+    name: ToolNames.attachmentRead,
+    kind: ToolKind.read,
+    description: '读取对话中任何一条消息携带的附件内容（只读，直接执行）。'
+        '历史消息里的附件以 [附件] 声明行给出 type 与 id；'
+        '需要查看时请主动调用，不要让用户重新发送',
+    paramsDoc: 'type: note|message|file(必填); id(必填: 附件对象的 id)',
+    example:
+        '{"tool":"attachment.read","args":{"type":"file","id":"<文件id>"}}',
+  ),
   ToolSpec(
     name: ToolNames.messageSetPriority,
     kind: ToolKind.write,
@@ -189,7 +203,10 @@ String buildToolSpecPrompt(DateTime now) {
     ..writeln('1. 原子化：一个工具块只表达一个最小变更；做多件事就输出多个块。')
     ..writeln('2. 全量审批：写工具的调用不直接生效，会进入「待确认区」由用户人工审批；'
         '你只负责生成提案，不要声称已生效。')
-    ..writeln('3. 只读工具（task.list/task.search/note.read/library.search）会直接执行并把结果回给你。')
+    ..writeln('3. 只读工具（task.list/task.search/note.read/library.search/attachment.read）'
+        '会直接执行并把结果回给你。')
+    ..writeln('   历史消息里带 [附件] 声明行的内容（如早轮发送的截图/文件），'
+        '用 attachment.read 按 type+id 主动读取，任何时候都可以。')
     ..writeln('   inbox.triage 也会直接执行：它只读消息、产出提案到待确认区，'
         '执行后你会收到提案数量汇总，不要声称消息已被标记或任务已创建。')
     ..writeln('4. 已归档任务不可修改/删除；没有删除笔记/文件的工具；不要触碰设置与密钥。')

@@ -70,6 +70,10 @@ export function dashboardHtml(): string {
       <option value="false">关闭</option>
     </select></div>
   </div>
+  <div class="row">
+    <div><label>并发数（1-8，Ollama / 远程 API 可设 2-4）</label><input id="f-maxConcurrent" type="number" min="1" max="8" placeholder="1（串行）"></div>
+    <div></div>
+  </div>
   <label>Base URL（OpenAI 兼容根地址）</label><input id="f-baseUrl" placeholder="如 https://api.deepseek.com/v1 或 http://127.0.0.1:8080/v1">
   <div class="row">
     <div><label>模型名</label><input id="f-model" placeholder="如 deepseek-chat"></div>
@@ -188,13 +192,14 @@ function fillForm(m) {
   $("f-name").value = m.name; $("f-provider").value = m.provider;
   $("f-baseUrl").value = m.baseUrl || ""; $("f-model").value = m.model;
   $("f-vision").value = m.vision === true ? "true" : m.vision === false ? "false" : "";
+  $("f-maxConcurrent").value = m.maxConcurrent || "";
   $("f-apiKey").value = "";
   scrollTo(0, 0);
 }
 function resetForm() {
   $("formTitle").textContent = "添加模型";
   $("f-orig-id").value = ""; $("f-id").disabled = false;
-  for (const k of ["f-id", "f-name", "f-baseUrl", "f-model", "f-apiKey"]) $(k).value = "";
+  for (const k of ["f-id", "f-name", "f-baseUrl", "f-model", "f-apiKey", "f-maxConcurrent"]) $(k).value = "";
   $("f-provider").value = "openai-compat"; $("f-vision").value = "";
 }
 
@@ -208,6 +213,8 @@ async function saveModel() {
     model: $("f-model").value.trim(),
   };
   const v = $("f-vision").value;
+  const mc = parseInt($("f-maxConcurrent").value, 10);
+  if (mc >= 1) body.maxConcurrent = Math.min(8, mc);
   if (v !== "") { body.vision = v === "true"; body.visionExplicit = true; }
   const key = $("f-apiKey").value;
   if (key) body.apiKey = key;

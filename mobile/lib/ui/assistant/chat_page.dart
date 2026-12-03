@@ -50,22 +50,24 @@ List<T> clampScreenshotBatch<T>(List<T> picked) =>
 // F03 Step2/3：截图整理约定已下沉到
 // services/assistant/screenshot_convention.dart（UI 横幅与模型系统前言共用）。
 
-/// F03：空文本 + 含截图时的默认可发送指令（此前空文本会被 _send 直接吞掉，
-/// 用户面对「点了发送没反应」）。
-const String kScreenshotOnlyDefaultText = '帮我整理这些截图。';
-
-/// F03：决定本回合要发送的文本（纯函数，便于单测）。
+/// 决定本回合要发送的文本（纯函数，便于单测）。
 ///
-/// - 有文本 → 原文；
-/// - 无文本但含截图附件 → [kScreenshotOnlyDefaultText]；
-/// - 无文本也无截图 → null，调用方应拒绝发送（保持既有语义：纯空不可发）。
+/// 2026-12（用户定稿，取代 F03 的「空文本+截图 → 注入默认指令」）：
+/// 允许单独发送文件/图片——**有任何附件即可空文本发送**，且不再注入
+/// 「帮我整理这些截图」之类的默认话语：用户消息正文就是空的，
+/// 消息流里只显示附件卡、不显示空气泡；模型侧仍有系统前言约定
+/// （screenshot_convention，只进模型不进用户消息）。
+///
+/// - 有文本 → 原文（仅 trim）；
+/// - 无文本但有附件 → ''（空文本随附件发送）；
+/// - 无文本也无附件 → null，调用方应拒绝发送（纯空不可发）。
 String? outgoingTextFor({
   required String typed,
-  required bool hasScreenshotAttachments,
+  required bool hasAttachments,
 }) {
   final text = typed.trim();
   if (text.isNotEmpty) return text;
-  return hasScreenshotAttachments ? kScreenshotOnlyDefaultText : null;
+  return hasAttachments ? '' : null;
 }
 
 /// 对话页（assistant-v4-ui §3，2026-11-08 重设计）：
@@ -122,6 +124,11 @@ class ChatPage extends StatefulWidget {
 class ChatPageState extends State<ChatPage> {
   final _input = TextEditingController();
   final _scroll = ScrollController();
+
+  /// 跟随到底开关（2026-12 用户定稿）：流式期间允许上滚——
+  /// 用户滚离底部（>50dp）后停止自动跟随，回到底部附近自动恢复；
+  /// 自己发消息时强制回底。替代原先每个流事件无条件 jumpTo 的锁底行为。
+  bool _followBottom = true;
 
   /// 搜索定位目标（§2.3）：非 null 时在消息流里高亮该条并滚动到位。
   String? _searchHitMessageId;
@@ -293,11 +300,73 @@ class ChatPageState extends State<ChatPage> {
     await _reload();
   }
 
+  /// 批量审批（2026-12 用户定稿：会话内提案支持全部通过/全部放弃）。
+  /// 逐条走 ProposalExecutor，与单条完全同口径（逐条落库、逐条校验），
+  /// 失败不中断后续，结束统一提示失败数并刷新。
+  Future<void> _approveAllProposals() async {
+    final all = _pendingProposals;
+    if (all.isEmpty) return;
+    HapticFeedback.mediumImpact();
+    setState(() => _proposalBusy = true);
+    var failed = 0;
+    try {
+      for (final p in all) {
+        try {
+          final exec = await ProposalExecutor.instance.approve(p.id);
+          if (!exec.ok) failed++;
+        } catch (_) {
+          failed++;
+        }
+      }
+      if (mounted && failed > 0) _showSnack('$failed 条提案执行失败');
+    } finally {
+      if (mounted) setState(() => _proposalBusy = false);
+    }
+    await _reload();
+  }
+
+  Future<void> _rejectAllProposals() async {
+    final all = _pendingProposals;
+    if (all.isEmpty) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('放弃全部提案'),
+        content: Text('放弃全部 ${all.length} 条待确认提案？此操作不可撤销。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('全部放弃'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    setState(() => _proposalBusy = true);
+    try {
+      for (final p in all) {
+        try {
+          await ProposalExecutor.instance.reject(p.id);
+        } catch (_) {
+          // 放弃失败不阻塞其余；刷新后状态自明
+        }
+      }
+    } finally {
+      if (mounted) setState(() => _proposalBusy = false);
+    }
+    await _reload();
+  }
+
   @override
   void initState() {
     super.initState();
     _conversation = widget.conversation;
     _searchHitMessageId = widget.initialScrollToMessageId;
+    _scroll.addListener(_onScrollFollow);
     _reload();
     // task-50：模型名称异步解析，不阻塞首帧
     unawaited(_refreshModelDisplayName());
@@ -539,7 +608,14 @@ class ChatPageState extends State<ChatPage> {
         _pendingAttachments.map(_metaOf),
       );
 
-  void _scrollToBottom() {
+  void _onScrollFollow() {
+    if (!_scroll.hasClients) return;
+    final pos = _scroll.position;
+    _followBottom = pos.maxScrollExtent - pos.pixels <= 50;
+  }
+
+  void _scrollToBottom({bool force = false}) {
+    if (!force && !_followBottom) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (_scroll.hasClients) {
         _scroll.jumpTo(_scroll.position.maxScrollExtent);
@@ -859,7 +935,7 @@ class ChatPageState extends State<ChatPage> {
           if (!failed) _completedToolSteps++;
           _settleToolSegment(
             index: ev.blockIndex,
-            status: failed ? '未能理解，已跳过' : '已回注',
+            status: failed ? '未能理解，已跳过' : kToolStatusDone,
             detail: ev.content,
             failed: failed,
           );
@@ -929,7 +1005,7 @@ class ChatPageState extends State<ChatPage> {
         if (!failed) setState(() => _completedToolSteps++);
         setState(() => _settleToolSegment(
               index: ev.blockIndex,
-              status: failed ? '未能理解，已跳过' : '已回注',
+              status: failed ? '未能理解，已跳过' : kToolStatusDone,
               detail: ev.content,
               failed: failed,
             ));
@@ -1065,13 +1141,16 @@ class ChatPageState extends State<ChatPage> {
 
   void _send() {
     if (_busy) return;
-    // F03：空文本 + 截图 → 默认指令（其它空文本仍不可发）。
+    // 2026-12：有任何附件即可空文本发送（不再注入默认话语）。
     final text = outgoingTextFor(
       typed: _input.text,
-      hasScreenshotAttachments: _hasScreenshotAttachments,
+      hasAttachments: _pendingAttachments.isNotEmpty,
     );
     if (text == null) return;
     _input.clear();
+    // 自己发消息：强制回到底部并恢复跟随（2026-12 跟随到底策略）
+    _followBottom = true;
+    _scrollToBottom(force: true);
     final attachments = List<ChatAttachment>.of(_pendingAttachments);
     setState(() {
       _segments = [];
@@ -1357,6 +1436,8 @@ class ChatPageState extends State<ChatPage> {
                     busy: _proposalBusy,
                     onApprove: _approveProposal,
                     onReject: _rejectProposal,
+                    onApproveAll: _approveAllProposals,
+                    onRejectAll: _rejectAllProposals,
                   ),
                 // F36 方案A：胶囊行（模型胶囊最左 + 思考强度胶囊 + 右侧上下文圆环）。
                 ReasoningPillRow(
@@ -1641,84 +1722,39 @@ class ChatPageState extends State<ChatPage> {
     }
     return CollapsibleContent(
       fadeSurface: cs.surface,
-      child: _markdownView(m.content, cs),
+      // 2026-12：历史消息同样补围栏——被取消/出错的回合可能留下未闭合围栏，
+      // 显示层补齐（不落库），防触发 flutter_markdown 块收尾断言。
+      child: _markdownView(closeUnclosedFence(m.content), cs),
     );
   }
 
   /// 统一的 Markdown 渲染（F34：历史与流式共用同一套样式）。
   ///
-  /// B34（2026-11-22，task-22 rev5 方案）：流式正文可能停在「围栏已开、还没闭合」
-  /// 的中间态。该中间态下由我们的 FencedCodeBuilder 接管 pre，会让 flutter_markdown
-  /// 在块收尾自检（builder.dart:267 assert(_inlines.isEmpty)）失败，继发
-  /// sliver_multi_box_adaptor.dart:276。因此这里给流式调用一个 [useDefaultPre] 开关：
-  /// 未闭合期间交给上游默认 pre 渲染（同一 MarkdownBody、同一样式表、同一份数据，
-  /// 不补围栏、不跳 Markdown），围栏闭合后自动恢复既有自定义 pre。
-  /// 未闭合期间的可见差异（复制按钮暂缺、块高略变）已经用户批准。
+  /// 2026-12（用户定稿：容错增强）：交给 MarkdownBody 前**显示副本**先过容错——
+  /// 未闭合的围栏代码块补上 closing fence（历史消息走 [closeUnclosedFence]，
+  /// 流式正文走 [sanitizeStreamingMarkdown]，见调用处），因此全程可用
+  /// FencedCodeBuilder（常驻复制按钮），不再保留 B34 的「未闭合期间退回
+  /// 默认 pre」分支；落库原文绝不动。
   ///
   /// [keyIdentity] 只给流式正文用（传该文本段对象）：非空时给 MarkdownBody 一个
-  /// 「段身份 + pre 模式」的局部 key，使「默认 pre → 自定义 pre」切换时新建一份
-  /// MarkdownBody 状态，避免 didUpdateWidget→_parseMarkdown 复用旧 builder 再触发
-  /// builder.dart:267。历史消息不传 keyIdentity，保持无 key 的既有行为。
+  /// 「段身份」的局部 key，维持重建期间的稳定身份。
   Widget _markdownView(
     String data,
     ColorScheme cs, {
     bool selectable = true,
-    bool useDefaultPre = false,
     Object? keyIdentity,
   }) =>
       MarkdownBody(
-        key: keyIdentity == null
-            ? null
-            : ValueKey<Object>((keyIdentity, useDefaultPre)),
+        key: keyIdentity == null ? null : ValueKey<Object>(keyIdentity),
         data: data,
         selectable: selectable,
         softLineBreak: true,
         // F21 第③阶段：fenced code 横向滚动 + 常驻复制按钮（普通 markdown 不动）。
-        builders: useDefaultPre
-            ? const <String, MarkdownElementBuilder>{}
-            : <String, MarkdownElementBuilder>{"pre": FencedCodeBuilder(cs)},
+        builders: <String, MarkdownElementBuilder>{
+          "pre": FencedCodeBuilder(cs),
+        },
         styleSheet: _chatMarkdownSheet(cs),
       );
-
-  /// 流式正文里是否还有**未闭合的围栏代码块**（B34 / task-22 rev5）。
-  ///
-  /// 行级状态机，不做奇偶计数（计数会被行内反引号、语言标识、缩进代码块带偏）：
-  /// - 开栏：行首（至多 3 个空格缩进）连续 ≥3 个反引号或波浪号，其后允许语言标识；
-  /// - 闭栏：与开栏同字符、长度不短于开栏，且围栏之后只剩空白；
-  /// - 普通行、行内反引号、4 个及以上空格缩进的代码行都不算围栏。
-  /// 只用于选择渲染分支，不改数据、不补围栏。
-  bool _hasUnclosedFence(String text) {
-    String? openChar;
-    var openLength = 0;
-
-    for (final line in text.split('\n')) {
-      var i = 0;
-      var indent = 0;
-      while (i < line.length && line.codeUnitAt(i) == 0x20 && indent < 4) {
-        i += 1;
-        indent += 1;
-      }
-      if (indent > 3 || i >= line.length) continue;
-      final char = line[i];
-      if (char != '`' && char != '~') continue;
-      var run = 0;
-      while (i + run < line.length && line[i + run] == char) {
-        run += 1;
-      }
-      if (run < 3) continue;
-      final rest = line.substring(i + run);
-      if (openChar == null) {
-        openChar = char;
-        openLength = run;
-        continue;
-      }
-      if (char == openChar && run >= openLength && rest.trim().isEmpty) {
-        openChar = null;
-        openLength = 0;
-      }
-    }
-    return openChar != null;
-  }
 
   MarkdownStyleSheet _chatMarkdownSheet(ColorScheme cs) => MarkdownStyleSheet(
         p: TextStyle(fontSize: 16, height: 1.6, color: cs.onSurface),
@@ -1765,8 +1801,8 @@ class ChatPageState extends State<ChatPage> {
       ..active = false
       ..endedAt = DateTime.fromMillisecondsSinceEpoch(m.createdAt)
       ..toolName = tool
-      ..summary = tool == null ? '工具回注' : toolDisplay(tool).$1
-      ..status = failed ? '未能理解，已跳过' : '已回注'
+      ..summary = tool == null ? '执行操作' : toolDisplay(tool).$1
+      ..status = failed ? '未能理解，已跳过' : kToolStatusDone
       ..failed = failed
       ..detail = detail
       ..expanded = _expandedToolMsgIds.contains(m.id);
@@ -1818,30 +1854,36 @@ class ChatPageState extends State<ChatPage> {
     }
     final widgets = <Widget>[];
     if (isUser) {
-      // 用户消息：右对齐 pill；附件卡栈在 pill 下方独立成行
-      widgets.add(Align(
-        alignment: Alignment.centerRight,
-        child: GestureDetector(
-          onLongPress: () => _showMessageActions(m),
-          child: Container(
-            margin: const EdgeInsets.symmetric(vertical: 4),
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-            constraints: BoxConstraints(maxWidth: _pillMaxWidth(context)),
-            decoration: _userPillDecoration(cs),
-            child: m.content.isNotEmpty
-                ? _messageText(context, m, cs)
-                : const SizedBox.shrink(),
-          ),
-        ),
-      ));
-      if (m.attachments.isNotEmpty) {
+      // 用户消息：右对齐 pill；附件卡栈在 pill 下方独立成行。
+      // 2026-12（用户定稿）：空文本（纯附件消息）不渲染空气泡；
+      // 泡泡与附件卡栈之间留 6dp（原先紧贴，不美观）。
+      if (m.content.isNotEmpty) {
         widgets.add(Align(
           alignment: Alignment.centerRight,
-          child: ConstrainedBox(
-            constraints: BoxConstraints(maxWidth: _pillMaxWidth(context)),
-            child: AttachmentCardStack(
-              attachments: m.attachments,
-              metaOf: _metaOf,
+          child: GestureDetector(
+            onLongPress: () => _showMessageActions(m),
+            child: Container(
+              margin: const EdgeInsets.symmetric(vertical: 4),
+              padding:
+                  const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              constraints: BoxConstraints(maxWidth: _pillMaxWidth(context)),
+              decoration: _userPillDecoration(cs),
+              child: _messageText(context, m, cs),
+            ),
+          ),
+        ));
+      }
+      if (m.attachments.isNotEmpty) {
+        widgets.add(Padding(
+          padding: EdgeInsets.only(top: m.content.isNotEmpty ? 6 : 0),
+          child: Align(
+            alignment: Alignment.centerRight,
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: _pillMaxWidth(context)),
+              child: AttachmentCardStack(
+                attachments: m.attachments,
+                metaOf: _metaOf,
+              ),
             ),
           ),
         ));
@@ -1908,11 +1950,12 @@ class ChatPageState extends State<ChatPage> {
           ),
         SingleSegment(:final segment) => switch (segment.kind) {
             // F34：生成中的正文也走 Markdown 渲染（原先纯文本，会出现裸 ** 星号）。
+            // 2026-12 容错增强：显示副本先过 sanitize（补齐未闭合围栏/行内标记），
+            // 全程 FencedCodeBuilder，不再退回默认 pre。
             ChatStreamSegmentKind.text => _markdownView(
-              segment.text,
+              sanitizeStreamingMarkdown(segment.text),
               cs,
               selectable: false,
-              useDefaultPre: _hasUnclosedFence(segment.text),
               keyIdentity: segment,
             ),
             ChatStreamSegmentKind.thinking => ThinkingBlock(

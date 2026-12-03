@@ -27,8 +27,8 @@ import 'task_anchors_test.dart' show createBaseTables;
 /// 1) 活动流式区的**常量身份** ValueKey('active-streaming-turn')：零历史首回合外层
 ///    ListView 的 children 会从「仅活动区」变成「用户消息 + assistant 占位 + 活动区」，
 ///    无 key 时按位置匹配会拆掉重建这棵子树；
-/// 2) 流式正文遇到**未闭合围栏**时改走上游默认 pre（_markdownView 的 useDefaultPre，
-///    由 _hasUnclosedFence 行级状态机判定），围栏闭合后自动恢复既有 FencedCodeBuilder。
+/// 2) 流式正文的未闭合围栏/行内标记在**显示层**补齐（sanitizeStreamingMarkdown，
+///    不落库），全程 FencedCodeBuilder；落库原文保持原样。
 ///    依据是 task-31 的受控对照：默认 pre 四步全过、自定义 pre 在「有代码但未闭合」
 ///    阶段触发 flutter_markdown builder.dart:267，并继发 sliver276；临时候选
 ///    （visitText 只处理空白文本）已被证伪并撤回。
@@ -284,15 +284,16 @@ void main() {
           isTrue,
           reason: '第 ${i + 1} 段之后活动区仍应是同一个 element');
 
-      // 第 4-6 段：围栏已开、未闭合 → 走上游默认 pre（无 markdown-code-block）
-      // 第 7 段：围栏闭合 → 恢复既有 FencedCodeBuilder（用户已批准的中间态到此结束）
+      // 2026-12 容错增强（取代 B34 默认 pre 回退）：未闭合围栏在显示层补齐，
+      // 全程走 FencedCodeBuilder。第 4 段围栏刚开、代码内容为空 → 空 pre
+      // 回退默认渲染（无自定义块）；第 5-7 段有代码内容 → 自定义代码块在场。
       final customCodeBlock = find.byKey(const ValueKey('markdown-code-block'));
-      if (i + 1 >= 4 && i + 1 <= 6) {
+      if (i + 1 == 4) {
         expect(customCodeBlock, findsNothing,
-            reason: '第 ${i + 1} 段围栏未闭合，应走默认 pre（不应出现自定义代码块）');
-      } else if (i + 1 == 7) {
+            reason: '第 4 段围栏刚开且无代码内容，空代码块不接管');
+      } else if (i + 1 >= 5 && i + 1 <= 7) {
         expect(customCodeBlock, findsOneWidget,
-            reason: '第 7 段围栏已闭合，应恢复 FencedCodeBuilder（常驻复制按钮那套）');
+            reason: '第 ${i + 1} 段围栏在显示层已补齐，全程 FencedCodeBuilder');
       }
     }
 

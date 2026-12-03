@@ -106,3 +106,38 @@ test("GatePool：同一 key 返回同一个闸实例", () => {
   assert.equal(pool.gateFor("x"), pool.gateFor("x"));
   assert.notEqual(pool.gateFor("x"), pool.gateFor("y"));
 });
+
+test("GatePool：按 key 下发并发上限（2026-12 模型配置 maxConcurrent）", async () => {
+  const pool = new GatePool(1, 8);
+  let active = 0;
+  let peak = 0;
+  const task = async () => {
+    active++;
+    peak = Math.max(peak, active);
+    await sleep(20);
+    active--;
+  };
+  // 默认（不下发）仍串行
+  await Promise.all([pool.acquireSlot("m").then((r) => task().finally(r)),
+    pool.acquireSlot("m").then((r) => task().finally(r))]);
+  assert.equal(peak, 1, "缺省 maxConcurrent=1 必须串行");
+  // 下发 3：同一 key 也允许并行（闸空闲时换闸生效）
+  await Promise.all([
+    pool.acquireSlot("m", 3).then((r) => task().finally(r)),
+    pool.acquireSlot("m", 3).then((r) => task().finally(r)),
+    pool.acquireSlot("m", 3).then((r) => task().finally(r)),
+  ]);
+  assert.ok(peak > 1, "maxConcurrent=3 时多会话应并发");
+  assert.ok(peak <= 3, "但不得超过上限");
+});
+
+test("GatePool：上限变更时旧闸在跑则沿用旧闸，空闲后换新上限", async () => {
+  const pool = new GatePool(1, 8);
+  const gate1 = pool.gateFor("m", 1);
+  const release = await gate1.acquireSlot(); // 旧闸占用中
+  assert.equal(pool.gateFor("m", 4), gate1, "在跑的旧闸不被替换");
+  release();
+  const gate2 = pool.gateFor("m", 4);
+  assert.notEqual(gate2, gate1, "空闲后换用新上限的闸");
+  assert.equal(gate2.maxConcurrency, 4);
+});

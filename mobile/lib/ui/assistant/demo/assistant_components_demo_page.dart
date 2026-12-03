@@ -69,13 +69,13 @@ class _DemoState extends State<AssistantComponentsDemoPage> {
             ThinkingBlock(segment: _thinkSeg(active: true), onToggle: () {}),
           ]),
           _section('工具块（成功/失败/执行中）', [
-            ToolCallBlock(segment: _toolSeg('已回注'), onToggle: () {}),
+            ToolCallBlock(segment: _toolSeg('已完成'), onToggle: () {}),
             ToolCallBlock(segment: _toolSeg('未能理解，已跳过', failed: true), onToggle: () {}),
             ToolCallBlock(segment: _toolSeg('执行中', active: true), onToggle: () {}),
           ]),
           _section('工具聚合（2+ 成功）', [
             ToolStepsGroup(
-              steps: [_toolSeg('已回注'), _toolSeg('已回注'), _toolSeg('已回注')],
+              steps: [_toolSeg('已完成'), _toolSeg('已完成'), _toolSeg('已完成')],
               onStepToggle: (_) {},
             ),
           ]),

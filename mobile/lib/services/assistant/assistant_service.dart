@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:uuid/uuid.dart';
@@ -10,7 +9,7 @@ import '../context_window.dart';
 import '../database.dart';
 import '../library_file_service.dart';
 import 'assistant_client.dart';
-import 'image_encoder.dart';
+import 'attachment_expansion.dart' as expansion;
 import 'models.dart';
 import 'proposal_executor.dart';
 import 'proposal_service.dart';
@@ -311,94 +310,19 @@ class AssistantService {
   }
 
   // ---- 附件展开（design-v3 §3.6：请求前展开为上下文块） ----
-
-  static const _attachmentMaxChars = 8000;
+  // 2026-12（用户定稿③）：实现下沉到 attachment_expansion.dart，
+  // 与 attachment.read 只读工具（ProposalExecutor）共用同一份展开逻辑；
+  // 这里保留实例方法做委托（既有调用方/测试不动）。
 
   /// 把消息级附件引用展开为带引用头的正文块（[#note:标题] 等）。
-  /// 文本类文件做正文抽取（截断）；图片文件在 [visionCapable] 时内联
-  /// 缩放后的 PNG（[ChatAttachment.dataBase64]），否则只在头部声明
-  /// 「未附带图像内容」——避免非多模态模型误以为能看图。
   Future<List<ChatAttachment>> expandAttachments(List<ChatAttachment> refs,
-      {bool visionCapable = false}) async {
-    final db = AppDatabase.instance;
-    final out = <ChatAttachment>[];
-    for (final ref in refs) {
-      switch (ref.type) {
-        case ChatAttachmentType.note:
-          final note = await db.getNoteById(ref.id);
-          if (note == null) break;
-          out.add(ChatAttachment(
-            type: ref.type,
-            id: ref.id,
-            content: _cap('[#note:${note.title}]\n${note.content}'),
-          ));
-        case ChatAttachmentType.message:
-          final msg = await db.getMessageById(ref.id);
-          if (msg == null) break;
-          out.add(ChatAttachment(
-            type: ref.type,
-            id: ref.id,
-            content: _cap('[#message:${msg.title}]\n${msg.body}'),
-          ));
-        case ChatAttachmentType.file:
-          final file = await db.getFileById(ref.id);
-          if (file == null) break;
-          var header = '[#file:${file.name}]（${file.mimeType ?? '未知类型'}）';
-          final mime = file.mimeType ?? '';
-          String? dataBase64;
-          if (mime.startsWith('image/')) {
-            if (visionCapable) {
-              final inline = await encodeInlineImage(file.localPath);
-              if (inline != null) {
-                dataBase64 = inline.dataBase64;
-                header =
-                    '$header\n[图像已内联：${inline.width}×${inline.height} PNG]';
-              } else {
-                header = '$header\n（图像读取失败，未附带图像内容）';
-              }
-            } else {
-              header = '$header\n（当前模型不支持图像输入，未附带图像内容）';
-            }
-          } else if ((mime.startsWith('text/') || mime.endsWith('json')) &&
-              (file.size ?? 0) < 256 * 1024) {
-            try {
-              final text = await File(file.localPath).readAsString();
-              header = '$header\n$text';
-            } catch (_) {
-              // 读不出来就只给头部元信息
-            }
-          }
-          out.add(ChatAttachment(
-            type: ref.type,
-            id: ref.id,
-            content: _cap(header),
-            // dataBase64 固定是 PNG 重编码产物，mimeType 描述的是它而非原文件
-            mimeType: dataBase64 != null ? 'image/png' : null,
-            dataBase64: dataBase64,
-          ));
-      }
-    }
-    return out;
-  }
+          {bool visionCapable = false}) =>
+      expansion.expandAttachments(AppDatabase.instance, refs,
+          visionCapable: visionCapable);
 
   /// F03 Step3：本回合附件里是否含**截图**（图片文件）。
-  ///
-  /// 与 [visionCapable] 解耦：非 vision 模型看不到图，但用户「整理截图」的
-  /// 意图仍成立，整理约定照样要注入系统前言，避免模型按纯文本瞎猜。
-  /// 只看 `file` 类型引用（笔记/消息引用不可能是截图）。
-  Future<bool> attachmentsContainScreenshot(List<ChatAttachment> refs) async {
-    final db = AppDatabase.instance;
-    for (final ref in refs) {
-      if (ref.type != ChatAttachmentType.file) continue;
-      final file = await db.getFileById(ref.id);
-      if ((file?.mimeType ?? '').startsWith('image/')) return true;
-    }
-    return false;
-  }
-
-  static String _cap(String text) => text.length > _attachmentMaxChars
-      ? '${text.substring(0, _attachmentMaxChars)}…（已截断）'
-      : text;
+  Future<bool> attachmentsContainScreenshot(List<ChatAttachment> refs) =>
+      expansion.attachmentsContainScreenshot(AppDatabase.instance, refs);
 
   // ---- 回合发起 / 取消 ----
 
@@ -707,6 +631,10 @@ class AssistantService {
     final vision = await handle.channel.isVisionCapable(conversation.modelConfigId);
     final expanded =
         await expandAttachments(handle.attachments, visionCapable: vision);
+    // 2026-12（用户定稿③）：模型经 attachment.read 主动取回的**图片**附件
+    // （vision 模型下内联 PNG），随下一轮请求一起发送——工具结果走文本通道
+    // 带不回图像，图像只能借附件上下文消息回流。按 id 去重。
+    final readBackImages = <ChatAttachment>[];
     // F03 Step3/4：有截图时把「整理约定」注入系统前言（唯一拼接点见
     // screenshot_convention.dart）。约定**只进模型侧**：用户消息正文仍是
     // handle.text 原文（或 UI 的默认指令），不受影响、也不会重复拼。
@@ -809,18 +737,30 @@ class AssistantService {
       }
       forceContinuationOnce = false;
       // ---- 每轮：重建历史与请求（续跑必须看到上一轮回注的工具结果）----
-      final history = (await db.getChatMessages(conversation.id))
-          .where((m) {
-            if (m.content.isEmpty) return false;
-            // 本回合的 assistant 消息在 DB 里仍是 streaming（收尾才置 done）：
-            // 首轮按既有规则排除；续跑轮**纳入**，且时间戳早于工具消息，
-            // 顺序天然是 [user] → [assistant 正文] → [tool 结果]。
-            if (m.id == assistantMsg.id) return isContinuation;
-            return m.status == ChatMessageStatus.done;
-          })
-          .map((m) => ChatMessageModel(
-              role: m.role, content: m.content, attachments: m.attachments))
-          .toList();
+      // 2026-12（用户定稿③）：历史消息的附件不再随回合流失——逐条追加
+      // 「附件引用声明」（type+名字+id），模型随时可用 attachment.read
+      // 主动读取内容，而不是把全文被动再灌一遍；纯附件消息（空正文）
+      // 也因此不再被历史构建整体丢弃。
+      final history = <ChatMessageModel>[];
+      for (final m in await db.getChatMessages(conversation.id)) {
+        // 本回合的 assistant 消息在 DB 里仍是 streaming（收尾才置 done）：
+        // 首轮按既有规则排除；续跑轮**纳入**，且时间戳早于工具消息，
+        // 顺序天然是 [user] → [assistant 正文] → [tool 结果]。
+        if (m.id == assistantMsg.id) {
+          if (!isContinuation) continue;
+        } else if (m.status != ChatMessageStatus.done) {
+          continue;
+        }
+        final decls = m.attachments.isEmpty
+            ? const <({String type, String id, String name})>[]
+            : await expansion.attachmentDisplayNames(db, m.attachments);
+        final content =
+            expansion.historyContentWithAttachmentDecls(m.content, decls);
+        // 空消息（无正文也无附件）不进上下文
+        if (content.isEmpty) continue;
+        history.add(ChatMessageModel(
+            role: m.role, content: content, attachments: m.attachments));
+      }
       // 请求消息序列：说明书前言（schema 的 role 枚举无 system，前言作为
       // 首条 user 消息注入，details §2.4 说明书由 mobile 组装）+ 历史
       // （streaming/error 占位与空消息不进上下文）。
@@ -875,7 +815,7 @@ class AssistantService {
           case ReadToolResult():
             readResultsThisRound++;
             // F31：回注正文带上工具名，历史回合的过程步骤才能显示
-            // 「读取任务列表」而不是笼统的「工具回注」。
+            // 「读取任务列表」而不是笼统的「执行操作」。
             final tool = block.tool ?? 'tool';
             final resultText = outcome.text;
             final content = '[$tool] $resultText';
@@ -884,6 +824,25 @@ class AssistantService {
                 conversation.id, content,
                 messageId: '${assistantMsg.id}_b${block.index}_result');
             pendingEvents.add(AssistantToolMessage(block.index, content));
+            // 2026-12 ③：attachment.read 读到图片时，把内联图像补进
+            // 后续轮的附件上下文（工具文本通道带不回图像）。
+            if (vision && block.tool == ToolNames.attachmentRead) {
+              final args = block.args ?? const <String, dynamic>{};
+              final type = args['type'];
+              final id = args['id'];
+              if (type is String && id is String) {
+                final inlined = await expandAttachments(
+                    [ChatAttachment(type: type, id: id)],
+                    visionCapable: true);
+                for (final a in inlined) {
+                  if (a.dataBase64 != null &&
+                      !expanded.any((e) => e.id == a.id) &&
+                      !readBackImages.any((e) => e.id == a.id)) {
+                    readBackImages.add(a);
+                  }
+                }
+              }
+            }
         }
       }
 
@@ -896,7 +855,7 @@ class AssistantService {
     if (window != null) {
       final budget = estimateRequestBudget(
         messages: requestMessages,
-        attachments: expanded,
+        attachments: [...expanded, ...readBackImages],
         limitTokens: window.tokens,
       );
       if (budget.over100) {
@@ -911,7 +870,7 @@ class AssistantService {
       await for (final ev in handle.channel.chat(
         conversationId: conversation.id,
         messages: requestMessages,
-        attachments: expanded,
+        attachments: [...expanded, ...readBackImages],
         modelConfigId: conversation.modelConfigId,
         // F36：本回合生效的推理档位（对话级覆盖 ?? 端点配置）。
         reasoning: handle.reasoning,

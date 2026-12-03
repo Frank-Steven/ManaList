@@ -146,4 +146,9 @@ export interface ModelConfig {
   vision?: boolean | null;
   /** 用户显式选择过视觉能力时为 true；此后 vision:false 才代表「用户关闭」。 */
   visionExplicit?: boolean;
+  /**
+   * 同一模型后端的并发请求数上限（2026-12，1-8）：缺省 1 = 串行
+   * （保守适配本地单槽推理服务）；支持并发的后端可调大，多个会话同时生成。
+   */
+  maxConcurrent?: number;
 }

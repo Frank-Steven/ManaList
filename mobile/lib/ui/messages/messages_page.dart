@@ -264,12 +264,12 @@ class MessagesPageState extends State<MessagesPage> {
       linkedTaskCount: _linkedTaskIds(m).length,
       linkedAllDone: _isLinkedDone(m));
 
-  /// 主关联任务的优先级（决定消息卡色点）。
-  String? _linkedTaskPriority(Message m) {
-    final ids = _linkedTaskIds(m);
-    if (ids.isEmpty) return null;
-    return _tasksById[ids.first]?.priority;
-  }
+  /// 全部关联任务的优先级（2026-12 用户定稿：消息条左下角横排色点，
+  /// 一个任务一个圆点）。任务对象缺失（未加载/已删除）的 id 跳过。
+  List<String> _linkedTaskPriorities(Message m) => [
+        for (final id in _linkedTaskIds(m))
+          if (_tasksById[id]?.priority case final p?) p,
+      ];
 
   // 分组结果缓存（2026-10-20 性能）：原来每次 setState（多选一行、折叠、切 chip）
   // 都重跑「全量过滤 + 分组 List 分配」；500 条时每帧都是 O(n) 分配。
@@ -1150,8 +1150,7 @@ class MessagesPageState extends State<MessagesPage> {
       swipeEnabled: !pickUI,
       embedded: embedded,
       linkedTaskDone: _isLinkedDone(m),
-      linkedTaskPriority: _linkedTaskPriority(m),
-      linkedTaskCount: _linkedTaskIds(m).length,
+      linkedTaskPriorities: _linkedTaskPriorities(m),
       actions: pickUI ? const [] : _actionsFor(m),
       startActions: pickUI ? const [] : _startActionsFor(m),
       onTap: () {

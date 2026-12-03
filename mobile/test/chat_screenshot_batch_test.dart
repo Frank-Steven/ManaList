@@ -30,25 +30,20 @@ void main() {
     });
   });
 
-  group('F03 空文本 + 截图可发送', () {
+  group('空文本 + 附件可发送（2026-12 用户定稿，取代 F03 默认指令）', () {
     test('有文本：用原文（仅 trim）', () {
-      expect(
-          outgoingTextFor(
-              typed: '  帮我看看这几张  ', hasScreenshotAttachments: true),
+      expect(outgoingTextFor(typed: '  帮我看看这几张  ', hasAttachments: true),
           '帮我看看这几张');
     });
 
-    test('无文本但有截图：给出默认指令（否则点发送没反应）', () {
-      final text = outgoingTextFor(typed: '   ', hasScreenshotAttachments: true);
-      expect(text, kScreenshotOnlyDefaultText);
-      expect(text, isNotEmpty);
-      expect(text!.trim(), isNotEmpty);
+    test('无文本但有附件：空文本随附件发送，不注入默认话语', () {
+      final text = outgoingTextFor(typed: '   ', hasAttachments: true);
+      expect(text, '');
     });
 
-    test('无文本也无截图：null，调用方拒绝发送（保持原有不可发语义）', () {
-      expect(outgoingTextFor(typed: '', hasScreenshotAttachments: false), isNull);
-      expect(outgoingTextFor(typed: '   ', hasScreenshotAttachments: false),
-          isNull);
+    test('无文本也无附件：null，调用方拒绝发送（纯空不可发）', () {
+      expect(outgoingTextFor(typed: '', hasAttachments: false), isNull);
+      expect(outgoingTextFor(typed: '   ', hasAttachments: false), isNull);
     });
   });
 

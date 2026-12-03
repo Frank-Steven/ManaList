@@ -52,6 +52,12 @@
       "type": "string",
       "enum": ["supported", "disabled", "unknown"],
       "description": "只读上报字段（不属于配置）：GET /v1/models 条目上由 desktop 按「模型名 + vision 三态」计算出的能力结论，供手机端如实显示「支持 / 已关闭 / 未确认」。配置侧写入会被忽略。可选"
+    },
+    "maxConcurrent": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 8,
+      "description": "同一模型后端的并发请求数上限（2026-12）：缺省 1（串行，保守适配本地单槽推理服务）；支持并发的后端（Ollama / llama.cpp -np / 远程 API）可调大，多个会话即可同时生成。超出排队，队满 429。可选"
     }
   }
 }
