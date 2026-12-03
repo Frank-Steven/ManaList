@@ -22,6 +22,11 @@ class ToolSpec {
   /// 预留工具（如 inbox.triage）：不进提示词，调用一律拒绝。
   final bool reserved;
 
+  /// 渐进披露（2026-12 强脚手架）：true = 说明书里只给一行目录，
+  /// 完整参数与示例由模型用 tool.describe 按需取回；false = 常驻全量
+  /// （高频工具，小模型多一跳查询只会多错一次）。
+  final bool deferred;
+
   const ToolSpec({
     required this.name,
     required this.kind,
@@ -29,6 +34,7 @@ class ToolSpec {
     required this.paramsDoc,
     required this.example,
     this.reserved = false,
+    this.deferred = false,
   });
 }
 
@@ -47,6 +53,10 @@ class ToolNames {
   static const attachmentRead = 'attachment.read';
   static const messageSetPriority = 'message.set_priority';
   static const inboxTriage = 'inbox.triage';
+
+  /// 渐进披露入口（2026-12 强脚手架）：低频工具只给目录，模型用本工具
+  /// 按需取完整参数说明与示例后再调用。
+  static const toolDescribe = 'tool.describe';
 }
 
 /// 首版工具清单（design-v3 §5.2）。
@@ -97,6 +107,7 @@ const List<ToolSpec> kToolSpecs = [
   ToolSpec(
     name: ToolNames.noteCreate,
     kind: ToolKind.write,
+    deferred: true,
     description: '新建一篇 markdown 笔记',
     paramsDoc: 'title(必填); content(markdown 正文); chapterId(可选, 缺省放入第一个章节)',
     example:
@@ -105,6 +116,7 @@ const List<ToolSpec> kToolSpecs = [
   ToolSpec(
     name: ToolNames.noteAppend,
     kind: ToolKind.write,
+    deferred: true,
     description: '向一篇笔记末尾追加内容',
     paramsDoc: 'noteId(必填); content(必填, 追加的 markdown 内容)',
     example:
@@ -113,6 +125,7 @@ const List<ToolSpec> kToolSpecs = [
   ToolSpec(
     name: ToolNames.noteRead,
     kind: ToolKind.read,
+    deferred: true,
     description: '读取一篇笔记（只读，直接执行）',
     paramsDoc: 'noteId(必填)',
     example: '{"tool":"note.read","args":{"noteId":"<笔记id>"}}',
@@ -120,6 +133,7 @@ const List<ToolSpec> kToolSpecs = [
   ToolSpec(
     name: ToolNames.anchorCreate,
     kind: ToolKind.write,
+    deferred: true,
     description: '把库中对象（一条消息/一个笔记章节/一个文件）关联到一个任务',
     paramsDoc: 'targetType: message|chapter|file(必填); targetId(必填: 消息/章节/文件 id); '
         'taskId(必填)。对象级关联，不改动任何正文',
@@ -129,6 +143,7 @@ const List<ToolSpec> kToolSpecs = [
   ToolSpec(
     name: ToolNames.anchorRemove,
     kind: ToolKind.write,
+    deferred: true,
     description: '移除一个任务锚点（只删关联，不动正文）',
     paramsDoc: 'anchorId(必填)',
     example: '{"tool":"anchor.remove","args":{"anchorId":"<锚点id>"}}',
@@ -136,6 +151,7 @@ const List<ToolSpec> kToolSpecs = [
   ToolSpec(
     name: ToolNames.librarySearch,
     kind: ToolKind.read,
+    deferred: true,
     description: '检索库：笔记/消息/文件的标题与正文（只读，直接执行）',
     paramsDoc: 'query(必填); types: ["note","message","file"] 子集(可选, 默认全部)',
     example: '{"tool":"library.search","args":{"query":"报销"}}',
@@ -156,6 +172,7 @@ const List<ToolSpec> kToolSpecs = [
   ToolSpec(
     name: ToolNames.messageSetPriority,
     kind: ToolKind.write,
+    deferred: true,
     description: '标记一条消息的优先级（一条消息一个提案）',
     paramsDoc: 'messageId(必填); priority: red|yellow|green|junk|none(必填)',
     example:
@@ -165,12 +182,22 @@ const List<ToolSpec> kToolSpecs = [
   ToolSpec(
     name: ToolNames.inboxTriage,
     kind: ToolKind.read,
+    deferred: true,
     description: '对指定范围的未处理消息批量评估（垃圾规则本地预过滤 + 模型分批评估），'
         '产出一组 message.set_priority / task.create 提案到待确认区；'
         '本身不直接改任何数据',
     paramsDoc: 'scope(必填): {status: 仅支持 "pending", limit: 1..50（默认50，'
         '超过50会报错，请分批调用）}',
     example: '{"tool":"inbox.triage","args":{"scope":{"status":"pending","limit":50}}}',
+  ),
+  // 渐进披露入口（2026-12 强脚手架）：常驻说明书，目录里的低频工具经它取详情。
+  ToolSpec(
+    name: ToolNames.toolDescribe,
+    kind: ToolKind.read,
+    description: '查询一个工具的完整参数说明与调用示例（只读，直接执行）。'
+        '「更多工具」目录里的工具调用前请先查询',
+    paramsDoc: 'name(必填): 工具名，如 note.create',
+    example: '{"tool":"tool.describe","args":{"name":"note.create"}}',
   ),
 ];
 
@@ -183,7 +210,12 @@ ToolSpec? toolSpecByName(String name) {
 
 /// 组装进 system prompt 的工具说明书（design-v3-details §2.4）。
 /// [now] 注入当前本地时间，供模型解析相对日期。
-String buildToolSpecPrompt(DateTime now) {
+///
+/// [progressive] = true（默认，2026-12 强脚手架）：高频工具常驻全量说明，
+/// 低频工具只给一行目录（deferred），模型用 tool.describe 按需取详情——
+/// 小模型上下文有限，说明书每轮请求都重复发送，目录化后显著瘦身。
+/// false = 全部工具全量说明（旧行为，评估 A/B 与回退用）。
+String buildToolSpecPrompt(DateTime now, {bool progressive = true}) {
   String fmt(DateTime d) =>
       '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')} '
       '${d.hour.toString().padLeft(2, '0')}:${d.minute.toString().padLeft(2, '0')} '
@@ -205,8 +237,8 @@ String buildToolSpecPrompt(DateTime now) {
     ..writeln('1. 原子化：一个工具块只表达一个最小变更；做多件事就输出多个块。')
     ..writeln('2. 全量审批：写工具的调用不直接生效，会进入「待确认区」由用户人工审批；'
         '你只负责生成提案，不要声称已生效。')
-    ..writeln('3. 只读工具（task.list/task.search/note.read/library.search/attachment.read）'
-        '会直接执行并把结果回给你。')
+    ..writeln('3. 只读工具（task.list/task.search/note.read/library.search/attachment.read/'
+        'tool.describe）会直接执行并把结果回给你。')
     ..writeln('   历史消息里带 [附件] 声明行的内容（如早轮发送的截图/文件），'
         '用 attachment.read 按 type+id 主动读取，任何时候都可以。')
     ..writeln('   inbox.triage 也会直接执行：它只读消息、产出提案到待确认区，'
@@ -217,13 +249,75 @@ String buildToolSpecPrompt(DateTime now) {
         'call:工具名{参数} 之类的伪函数调用文本。')
     ..writeln()
     ..writeln('## 工具清单');
+
+  String fullSection(ToolSpec s) =>
+      '### ${s.name}（${s.kind == ToolKind.read ? '只读' : '写，需审批'}）\n'
+      '${s.description}\n'
+      '参数：${s.paramsDoc}\n'
+      '示例：${s.example}\n';
+
   for (final s in kToolSpecs) {
-    if (s.reserved) continue;
-    buf
-      ..writeln('### ${s.name}（${s.kind == ToolKind.read ? '只读' : '写，需审批'}）')
-      ..writeln(s.description)
-      ..writeln('参数：${s.paramsDoc}')
-      ..writeln('示例：${s.example}');
+    if (s.reserved || (progressive && s.deferred)) continue;
+    buf.writeln(fullSection(s).trim());
+  }
+  if (progressive) {
+    final deferred = [
+      for (final s in kToolSpecs)
+        if (!s.reserved && s.deferred) s,
+    ];
+    if (deferred.isNotEmpty) {
+      buf
+        ..writeln()
+        ..writeln('## 更多工具（按需加载）')
+        ..writeln('以下工具给出一行目录（含参数要点）；示例与完整说明可用 '
+            'tool.describe 查询。目录里的信息已经足够正确调用时可直接调用：');
+      for (final s in deferred) {
+        // 2026-12 评估集实测：目录只给描述时模型会按高频工具的 id 习惯
+        // 猜参数名（noteId/anchorId/messageId 全错成 id）——参数要点必须内联。
+        buf.writeln('- ${s.name}（${s.kind == ToolKind.read ? '只读' : '写，需审批'}）：'
+            '${s.description}。参数：${s.paramsDoc}');
+      }
+    }
+  }
+  return buf.toString();
+}
+
+/// tool.describe 只读工具的输出：一个工具的完整说明书（格式与常驻章节一致）。
+/// [name] 未知或预留时返回可用的工具名清单，让模型自修正。
+String describeToolText(String name) {
+  final spec = toolSpecByName(name);
+  if (spec == null || spec.reserved) {
+    final available =
+        kToolSpecs.where((s) => !s.reserved).map((s) => s.name).join(' / ');
+    return '没有名为「$name」的工具。可用工具：$available';
+  }
+  return '### ${spec.name}（${spec.kind == ToolKind.read ? '只读，直接执行' : '写，需审批'}）\n'
+      '${spec.description}\n'
+      '参数：${spec.paramsDoc}\n'
+      '调用格式（围栏块）：\n```tool\n${spec.example}\n```';
+}
+
+/// 校验失败回注（2026-12 强脚手架）：错误原因 + 模型上次输出 + 修复模板
+/// 三件套——只说「再试一次」小模型不会自修正，把它的原始输出和正确范式
+/// 一起回注，下一轮它才能对着改。第一行是给人看的简明结论。
+///
+/// [raw] 为模型原始块文本（截断 400 字防爆历史）；[tool] 命中已知工具时
+/// 附修复模板，未知工具改列可用工具清单。
+String validationFailureNote(String? tool, String? raw, String reason) {
+  final buf = StringBuffer('一个动作未能理解，已跳过：$reason');
+  final trimmed = raw?.trim() ?? '';
+  if (trimmed.isNotEmpty) {
+    final shown =
+        trimmed.length > 400 ? '${trimmed.substring(0, 400)}…（已截断）' : trimmed;
+    buf.write('\n你的输出：$shown');
+  }
+  final spec = tool == null ? null : toolSpecByName(tool);
+  if (spec != null && !spec.reserved) {
+    buf.write('\n修复模板（参数：${spec.paramsDoc}）：\n```tool\n${spec.example}\n```');
+  } else {
+    final available =
+        kToolSpecs.where((s) => !s.reserved).map((s) => s.name).join(' / ');
+    buf.write('\n可用工具：$available');
   }
   return buf.toString();
 }

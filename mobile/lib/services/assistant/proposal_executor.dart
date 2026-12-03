@@ -725,6 +725,10 @@ class ProposalExecutor {
         if (expanded.isEmpty) return '附件不存在或已被删除: $type/$id';
         return expanded.first.content ?? '（无法读取该附件内容）';
 
+      case ToolNames.toolDescribe:
+        // 渐进披露入口（2026-12）：不查库，直接回说明书文本。
+        return describeToolText(args['name'] as String);
+
       default:
         return '未知只读工具: $tool';
     }

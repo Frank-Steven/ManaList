@@ -470,6 +470,9 @@ class ProposalService {
       case ToolNames.inboxTriage:
         return InboxTriage.validateScope(args);
 
+      case ToolNames.toolDescribe:
+        return _reqString(args, 'name');
+
       default:
         return '未知工具: $tool';
     }

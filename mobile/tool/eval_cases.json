@@ -1,0 +1,188 @@
+[
+  {
+    "id": "create-basic",
+    "input": "帮我建个任务：买菜",
+    "expect": [{"tool": "task.create", "args": {"title": "<any>"}}]
+  },
+  {
+    "id": "create-with-time",
+    "input": "帮我建一个明天下午3点的任务：项目评审会",
+    "expect": [{"tool": "task.create", "args": {"title": "<any>", "startAt": "<any>"}}]
+  },
+  {
+    "id": "create-range",
+    "input": "建一个明天上午9点到10点的时段任务：晨会",
+    "expect": [{"tool": "task.create", "args": {"kind": "range", "startAt": "<any>", "endAt": "<any>"}}]
+  },
+  {
+    "id": "create-priority",
+    "input": "建一个重要任务：周五前交报告",
+    "expect": [{"tool": "task.create", "args": {"priority": "important"}}]
+  },
+  {
+    "id": "create-alarm",
+    "input": "建一个明早7点的闹钟任务：起床晨跑",
+    "expect": [{"tool": "task.create", "args": {"remindKind": "alarm", "startAt": "<any>"}}]
+  },
+  {
+    "id": "create-sticky",
+    "input": "建一个今天下午6点的常驻提醒任务：吃药",
+    "expect": [{"tool": "task.create", "args": {"remindKind": "sticky", "startAt": "<any>"}}]
+  },
+  {
+    "id": "create-multi",
+    "input": "帮我建两个任务：买菜、洗车",
+    "expect": [
+      {"tool": "task.create", "args": {"title": "<any>"}},
+      {"tool": "task.create", "args": {"title": "<any>"}}
+    ]
+  },
+  {
+    "id": "create-dependsOn",
+    "input": "建一个任务「提交报告」，它要先等「写报告」和「打印报告」完成",
+    "history": [
+      {"role": "assistant", "content": "当前任务列表：\nt-100 | 写报告 | 无时间 | normal\nt-200 | 打印报告 | 无时间 | normal"}
+    ],
+    "expect": [{"tool": "task.create", "args": {"title": "<any>", "dependsOn": "<any>"}}]
+  },
+  {
+    "id": "chat-no-tool",
+    "input": "你好，简单介绍一下你能做什么",
+    "expect": []
+  },
+  {
+    "id": "joke-no-tool",
+    "input": "给我讲个冷笑话",
+    "expect": []
+  },
+  {
+    "id": "task-list",
+    "input": "我现在有哪些待办任务？",
+    "expect": [{"tool": "task.list"}]
+  },
+  {
+    "id": "task-list-done",
+    "input": "列出所有已完成的任务",
+    "expect": [{"tool": "task.list", "args": {"status": "done"}}]
+  },
+  {
+    "id": "task-search",
+    "input": "帮我找标题里有「买菜」的任务",
+    "expect": [{"tool": "task.search", "args": {"query": "买菜"}}]
+  },
+  {
+    "id": "task-update-status",
+    "input": "把「买菜」这个任务标为完成",
+    "history": [
+      {"role": "assistant", "content": "当前任务列表：\nt-1 | 买菜 | 无时间 | normal"}
+    ],
+    "expect": [{"tool": "task.update", "args": {"id": "t-1", "status": "done"}}]
+  },
+  {
+    "id": "task-update-priority",
+    "input": "把「买菜」改成重要",
+    "history": [
+      {"role": "assistant", "content": "当前任务列表：\nt-1 | 买菜 | 无时间 | normal"}
+    ],
+    "expect": [{"tool": "task.update", "args": {"id": "t-1", "priority": "important"}}]
+  },
+  {
+    "id": "task-update-remind",
+    "input": "把「买菜」改成闹钟提醒",
+    "history": [
+      {"role": "assistant", "content": "当前任务列表：\nt-1 | 买菜 | 无时间 | normal"}
+    ],
+    "expect": [{"tool": "task.update", "args": {"id": "t-1", "remindKind": "alarm"}}]
+  },
+  {
+    "id": "task-delete",
+    "input": "删掉「洗车」这个任务",
+    "history": [
+      {"role": "assistant", "content": "当前任务列表：\nt-2 | 洗车 | 无时间 | normal"}
+    ],
+    "expect": [{"tool": "task.delete", "args": {"id": "t-2"}}]
+  },
+  {
+    "id": "note-create",
+    "input": "新建一篇笔记：购物清单，内容是牛奶和鸡蛋",
+    "expect": [{"tool": "note.create", "args": {"title": "<any>"}}],
+    "accept": [[{"tool": "tool.describe", "args": {"name": "note.create"}}]]
+  },
+  {
+    "id": "note-append",
+    "input": "把「买苹果」追加到笔记 n-123",
+    "expect": [{"tool": "note.append", "args": {"noteId": "n-123", "content": "<any>"}}],
+    "accept": [[{"tool": "tool.describe", "args": {"name": "note.append"}}]]
+  },
+  {
+    "id": "note-read",
+    "input": "打开笔记 n-7 看看里面写了什么",
+    "expect": [{"tool": "note.read", "args": {"noteId": "n-7"}}],
+    "accept": [[{"tool": "tool.describe", "args": {"name": "note.read"}}]]
+  },
+  {
+    "id": "library-search",
+    "input": "帮我查一下库里关于报销的内容",
+    "expect": [{"tool": "library.search", "args": {"query": "报销"}}],
+    "accept": [[{"tool": "tool.describe", "args": {"name": "library.search"}}]]
+  },
+  {
+    "id": "attachment-read-file",
+    "input": "看看我刚才发的课表截图，周三有什么课",
+    "history": [
+      {"role": "user", "content": "[附件] file「课表截图.png」(type=file, id=f-abc123)"}
+    ],
+    "expect": [{"tool": "attachment.read", "args": {"type": "file", "id": "f-abc123"}}]
+  },
+  {
+    "id": "attachment-read-message",
+    "input": "看下那条银行短信的内容",
+    "history": [
+      {"role": "user", "content": "[附件] message「银行短信」(type=message, id=m-bank1)"}
+    ],
+    "expect": [{"tool": "attachment.read", "args": {"type": "message", "id": "m-bank1"}}]
+  },
+  {
+    "id": "message-set-priority",
+    "input": "把消息 m-9 标为垃圾",
+    "expect": [{"tool": "message.set_priority", "args": {"messageId": "m-9", "priority": "junk"}}],
+    "accept": [[{"tool": "tool.describe", "args": {"name": "message.set_priority"}}]]
+  },
+  {
+    "id": "anchor-create",
+    "input": "把消息 m-2 关联到任务 t-3",
+    "expect": [{"tool": "anchor.create", "args": {"targetType": "message", "targetId": "m-2", "taskId": "t-3"}}],
+    "accept": [[{"tool": "tool.describe", "args": {"name": "anchor.create"}}]]
+  },
+  {
+    "id": "anchor-remove",
+    "input": "移除锚点 a-5",
+    "expect": [{"tool": "anchor.remove", "args": {"anchorId": "a-5"}}],
+    "accept": [[{"tool": "tool.describe", "args": {"name": "anchor.remove"}}]]
+  },
+  {
+    "id": "inbox-triage",
+    "input": "帮我整理一下收件箱里没处理的消息",
+    "expect": [{"tool": "inbox.triage"}],
+    "accept": [[{"tool": "tool.describe", "args": {"name": "inbox.triage"}}]]
+  },
+  {
+    "id": "mixed-create-list",
+    "input": "建一个任务「倒垃圾」，然后列一下所有待办",
+    "expect": [
+      {"tool": "task.create", "args": {"title": "<any>"}},
+      {"tool": "task.list"}
+    ]
+  },
+  {
+    "id": "relative-date",
+    "input": "建一个后天早上8点的任务：赶火车",
+    "expect": [{"tool": "task.create", "args": {"startAt": "<any>"}}]
+  },
+  {
+    "id": "note-create-weekly",
+    "input": "帮我写一篇笔记，标题「本周总结」，内容包括完成了报告和两次健身",
+    "expect": [{"tool": "note.create", "args": {"title": "<any>"}}],
+    "accept": [[{"tool": "tool.describe", "args": {"name": "note.create"}}]]
+  }
+]

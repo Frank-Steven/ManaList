@@ -806,7 +806,12 @@ class AssistantService {
             proposalsThisRound++;
             break;
           case ProposalValidationFailure():
-            final content = '一个动作未能理解，已跳过：${outcome.reason}';
+            // 2026-12 强脚手架：错误原因 + 模型上次输出 + 修复模板三件套
+            // （不再只丢一句「再试一次」），并视为可续跑反馈——模型下一轮
+            // 立刻对着模板重试，不必等用户再开一轮。
+            final content =
+                validationFailureNote(block.tool, block.raw, outcome.reason);
+            readResultsThisRound++;
             // R03②：只读/失败的确定性回注 id（同一条 assistant 消息 + block 序号）
             await ProposalExecutor.instance.reportToolMessage(
                 conversation.id, content,
