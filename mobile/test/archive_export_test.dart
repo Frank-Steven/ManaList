@@ -69,6 +69,7 @@ void main() {
       )
     ''');
     await createV8Tables(db);
+    await createTaskDependenciesTable(db);
     await db.execute(
         'CREATE TABLE notebooks(id TEXT PRIMARY KEY, name TEXT NOT NULL, sort INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)');
     await db.execute(
@@ -173,6 +174,7 @@ void main() {
     for (final name in [
       'manifest.json',
       'tasks.json',
+      'task_dependencies.json',
       'messages.json',
       'anchors.json',
       'library/notebooks.json',
@@ -180,6 +182,7 @@ void main() {
     ]) {
       expect(files.containsKey(name), isTrue, reason: '缺少 $name');
     }
+    expect(jsonListOf(files, 'task_dependencies.json'), isEmpty);
     final manifest = jsonOf(files, 'manifest.json');
     expect(manifest['format'], 'msgrepo-archive');
     expect(manifest['version'], 1);
@@ -241,6 +244,21 @@ void main() {
     final manifest = jsonOf(files, 'manifest.json');
     expect(manifest['counts'],
         {'tasks': 3, 'messages': 3, 'notes': 0, 'files': 0, 'anchors': 3});
+  });
+
+  test('任务依赖按原字段导出，存档仍为 v1', () async {
+    await insertTask('t1');
+    await insertTask('t2');
+    const dependency = {
+      'task_id': 't1',
+      'depends_on_task_id': 't2',
+      'created_at': 1234,
+    };
+    await db.insert('task_dependencies', dependency);
+
+    final files = await exportAndUnzip();
+    expect(jsonListOf(files, 'task_dependencies.json'), [dependency]);
+    expect(jsonOf(files, 'manifest.json')['version'], 1);
   });
 
   test('文件锚点（target_type=file）同样原样导出', () async {

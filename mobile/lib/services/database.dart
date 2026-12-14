@@ -1457,15 +1457,35 @@ class AppDatabase {
   Future<List<Task>> getTasks(
       {String? status,
       int limit = defaultTaskLimit,
-      int offset = 0}) async {
+      int offset = 0,
+      bool timedOnly = false,
+      bool newestUpdatedFirst = false}) async {
+    final db = await database;
+    final filters = [
+      if (status != null) 'status = ?',
+      if (timedOnly) 'start_at IS NOT NULL',
+    ];
+    final rows = await db.query(
+      'tasks',
+      where: filters.isEmpty ? null : filters.join(' AND '),
+      whereArgs: status != null ? [status] : null,
+      orderBy: newestUpdatedFirst
+          ? 'updated_at DESC, id ASC'
+          : 'start_at IS NULL, start_at ASC',
+      limit: limit,
+      offset: offset,
+    );
+    return rows.map(Task.fromRow).toList();
+  }
+
+  /// 提醒调度不受列表分页限制，只读取未来开始的活动任务。
+  Future<List<Task>> getReminderTasks({required int nowMs}) async {
     final db = await database;
     final rows = await db.query(
       'tasks',
-      where: status != null ? 'status = ?' : null,
-      whereArgs: status != null ? [status] : null,
-      orderBy: 'start_at IS NULL, start_at ASC',
-      limit: limit,
-      offset: offset,
+      where: 'status = ? AND start_at > ?',
+      whereArgs: [TaskStatus.active, nowMs],
+      orderBy: 'start_at ASC, id ASC',
     );
     return rows.map(Task.fromRow).toList();
   }
@@ -1986,6 +2006,10 @@ class AppDatabase {
     return rows.map(LibraryFile.fromRow).toList();
   }
 
+  // 用字面量前缀匹配后代，避免通配符和不区分大小写的 LIKE 跨到其他目录。
+  static String _folderTreeWhere(String column) =>
+      '($column = ? OR instr($column, ?) = 1)';
+
   /// 某个文件夹及其全部后代文件夹下的文件（2026-11-01 文件夹整选用）。
   /// v17：hidden 行（对话内上传的图片）不参与整选。
   Future<List<LibraryFile>> getFilesUnderFolder(String folder) async {
@@ -1996,8 +2020,8 @@ class AppDatabase {
       return rows.map(LibraryFile.fromRow).toList();
     }
     final rows = await db.query('files',
-        where: '(folder = ? OR folder LIKE ?) AND hidden = 0',
-        whereArgs: [folder, '$folder/%'],
+        where: '${_folderTreeWhere('folder')} AND hidden = 0',
+        whereArgs: [folder, '$folder/'],
         orderBy: 'created_at DESC');
     return rows.map(LibraryFile.fromRow).toList();
   }
@@ -2040,7 +2064,7 @@ class AppDatabase {
     if (path.isEmpty) return;
     final db = await database;
     await db.delete('library_folders',
-        where: 'path = ? OR path LIKE ?', whereArgs: [path, '$path/%']);
+        where: _folderTreeWhere('path'), whereArgs: [path, '$path/']);
   }
 
   /// 文件夹重命名：整棵子树换前缀（与 files.folder 的换前缀同语义）。
@@ -2048,7 +2072,7 @@ class AppDatabase {
     if (from.isEmpty || from == to) return;
     final db = await database;
     final rows = await db.query('library_folders',
-        where: 'path = ? OR path LIKE ?', whereArgs: [from, '$from/%']);
+        where: _folderTreeWhere('path'), whereArgs: [from, '$from/']);
     for (final r in rows) {
       final oldPath = r['path'] as String;
       final newPath = '$to${oldPath.substring(from.length)}';

@@ -178,7 +178,7 @@ void main() {
   test('④ 持续只读 → 首轮 + 最多 2 轮续跑（共 3 次请求）', () async {
     final fake = _ScriptedClient([
       [const ChatTokenDelta('第1轮$_readBlock')],
-      [const ChatTokenDelta('第2轮$_readBlock')],
+      [ChatTokenDelta('第2轮${_readBlock.replaceFirst('active', 'done')}')],
       [const ChatTokenDelta('第3轮$_readBlock')],
       [const ChatTokenDelta('第4轮$_readBlock')],
       [const ChatTokenDelta('第5轮$_readBlock')],
@@ -187,6 +187,48 @@ void main() {
 
     expect(fake.calls.length, 3,
         reason: 'maxToolContinuations = 2：首轮之外最多再请求 2 次');
+    final assistantId = (await currentAssistant())!.id;
+    final toolMessages = (await appDb.getChatMessages(conv.id))
+        .where((m) => m.role == ChatRole.tool);
+    expect(toolMessages, hasLength(3));
+    expect({for (final m in toolMessages) m.id: m.content}, {
+      '${assistantId}_b0_result': '[task.list] 没有 active 任务',
+      '${assistantId}_b1_result': '[task.list] 没有 done 任务',
+      '${assistantId}_b2_result': '[task.list] 没有 active 任务',
+    });
+    expect(
+      fake.calls[2].where((m) => m.role == ChatRole.tool).map((m) => m.content),
+      unorderedEquals(['[task.list] 没有 active 任务', '[task.list] 没有 done 任务']),
+    );
+  });
+
+  test('B50：流尾校验反馈与下一轮只读回注各落一条，第三轮均可见', () async {
+    // 省略关闭围栏后的换行，第一轮的失败块只能由 parser.finish() 产出。
+    final invalidTail = _readBlock.replaceFirst('active', 'invalid').trimRight();
+    final fake = _ScriptedClient([
+      [ChatTokenDelta('先查任务。$invalidTail')],
+      [const ChatTokenDelta('修正参数。$_readBlock')],
+      [const ChatTokenDelta('查完了。')],
+    ]);
+    final events = await run(fake);
+
+    expect(fake.calls, hasLength(3));
+    final results = events.whereType<AssistantToolMessage>().toList();
+    expect(results.map((e) => e.blockIndex), [0, 1]);
+    expect(results[0].content, contains('修复模板'));
+    expect(results[1].content, '[task.list] 没有 active 任务');
+    final assistantId = (await currentAssistant())!.id;
+    final toolMessages = (await appDb.getChatMessages(conv.id))
+        .where((m) => m.role == ChatRole.tool);
+    expect(toolMessages, hasLength(2));
+    expect({for (final m in toolMessages) m.id: m.content}, {
+      '${assistantId}_b0_result': results[0].content,
+      '${assistantId}_b1_result': results[1].content,
+    });
+    expect(
+      fake.calls[2].where((m) => m.role == ChatRole.tool).map((m) => m.content),
+      unorderedEquals(results.map((e) => e.content)),
+    );
   });
 
   test('⑤ 出错 → 不续跑，消息置 error', () async {

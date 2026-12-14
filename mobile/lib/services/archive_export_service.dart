@@ -64,6 +64,7 @@ class ArchiveExportService {
     final snapshot = await db.transaction((txn) async {
       return (
         tasks: await txn.query('tasks'),
+        taskDependencies: await txn.query('task_dependencies'),
         messages: await txn.query('messages'),
         anchors:
             await txn.query('task_anchors', orderBy: 'created_at ASC, id ASC'),
@@ -161,6 +162,7 @@ class ArchiveExportService {
     addText('library/files.json', encoder.convert(filesJson));
 
     addText('tasks.json', encoder.convert(snapshot.tasks));
+    addText('task_dependencies.json', encoder.convert(snapshot.taskDependencies));
     addText('messages.json', encoder.convert(messagesJson));
     addText('anchors.json', encoder.convert(snapshot.anchors));
 

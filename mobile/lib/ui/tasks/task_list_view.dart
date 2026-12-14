@@ -151,17 +151,17 @@ class TaskListViewState extends State<TaskListView> {
   Future<void> reload() async {
     final db = AppDatabase.instance;
     final results = await Future.wait([
-      db.getTasks(status: TaskStatus.active),
+      db.getTasks(status: TaskStatus.active, timedOnly: true),
       db.getUntimedTasks(),
-      db.getTasks(status: TaskStatus.done),
+      db.getTasks(status: TaskStatus.done, newestUpdatedFirst: true),
       db.getDependencyProgress(),
       db.getTaskDependencyEdges(),
-      db.countTasks(),
+      db.countTasks(status: TaskStatus.active),
+      db.countTasks(status: TaskStatus.done),
     ]);
     final active = results[0] as List<Task>;
     final untimed = results[1] as List<Task>;
-    final done = (results[2] as List<Task>)
-      ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+    final done = results[2] as List<Task>;
     final progress = results[3] as Map<String, (int, int)>;
     final edges = results[4] as List<(String, String)>;
     final byScale = {for (final s in _scaleTabs) s: <Task>[]};
@@ -172,7 +172,7 @@ class TaskListViewState extends State<TaskListView> {
     // getTasks 已按 start_at 升序，分组内天然有序
     if (!mounted) return;
       // P3-8：超过默认上限时提示一次（两个状态合计与总数比较）
-      final totalTasks = results[5] as int;
+      final totalTasks = (results[5] as int) + (results[6] as int);
       final shownTasks = active.length + untimed.length + done.length;
       if (shownTasks < totalTasks && !_limitHintShown) {
         _limitHintShown = true;
@@ -320,9 +320,7 @@ class TaskListViewState extends State<TaskListView> {
         if (sb == null) return -1;
         return sa.compareTo(sb);
       });
-    final doneSorted = [..._done]
-      ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
-    return [...sortTasksForList(active, _edges, _blocked), ...doneSorted];
+    return [...sortTasksForList(active, _edges, _blocked), ..._done];
   }
 
   List<Task> get _selectedTasks =>

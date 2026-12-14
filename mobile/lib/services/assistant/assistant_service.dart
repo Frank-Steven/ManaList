@@ -668,10 +668,8 @@ class AssistantService {
     var continuationRound = resumed ? resume.continuationRound : 0;
     // 恢复的首轮要按「续跑」处理历史（让模型看到已生成正文）
     var forceContinuationOnce = resumed;
-    // 已处理块的序号（跨轮保存，供检查点使用）
-    var lastBlockCount = resumed ? resume.nextBlockIndex : 0;
-    // 首轮解析器从检查点块序号继续：已处理过的块不会再产出
-    var nextParserStart = resumed ? resume.nextBlockIndex : 0;
+    // B50：同一 assistant 消息内跨轮递增，恢复从检查点的序号续接。
+    var nextBlockIndex = resumed ? resume.nextBlockIndex : 0;
     // F33：本轮各段思考文本（section → 文本），回合收尾落库到 assistant 消息。
     final thinkingBySection = <int, String>{};
     // R03-A6：恢复时回填已生成思考文本（历史「过程」行续上）
@@ -700,7 +698,7 @@ class AssistantService {
           phase: handle.phase.value.name,
           visibleText: visible.toString(),
           thinkingText: thinking,
-          nextBlockIndex: lastBlockCount,
+          nextBlockIndex: nextBlockIndex,
           continuationRound: continuationRound,
           inputText: handle.text,
           inputAttachments: handle.attachments,
@@ -774,10 +772,7 @@ class AssistantService {
       ];
 
       final thinkParser = ThinkTagParser();
-      // 恢复的首轮从检查点块序号继续（已处理块不再产出）；后续轮是新流，从 0 开始
-      final parser = ToolBlockParser(startBlockIndex: nextParserStart);
-      nextParserStart = 0;
-      lastBlockCount = parser.blockCount;
+      final parser = ToolBlockParser(startBlockIndex: nextBlockIndex);
 
       /// 本轮只读工具结果条数 / 本轮待审批提案条数（B19 续跑判据）。
       var readResultsThisRound = 0;
@@ -851,6 +846,16 @@ class AssistantService {
         }
       }
 
+      Future<void> handleBlocks(List<ParsedToolBlock> blocks) async {
+        if (blocks.isEmpty) return;
+        for (final block in blocks) {
+          await handleBlock(block);
+          nextBlockIndex = block.index + 1;
+        }
+        // R03-A6：流中和流尾的闭合块都在处理后立即写检查点。
+        await writeCheckpoint();
+      }
+
     // R03-A5（task-112）：**发请求前**做请求级预算硬闸门。
     // 每轮循环顶部判定（续跑轮也要，因为工具结果会加进历史）；
     // 超限 → 直接走既有 error 收尾（break 出 while），不发起网络请求、不静默截断。
@@ -902,14 +907,7 @@ class AssistantService {
               handle._emit(AssistantTextDelta(res.text, visible.toString()));
               scheduleCheckpoint(); // R03-A6：正文增量去抖落检查点
             }
-            for (final block in res.blocks) {
-              await handleBlock(block);
-            }
-            if (res.blocks.isNotEmpty) {
-              // R03-A6：闭合块处理后**立即**落检查点（避免崩溃后重放已处理块）
-              lastBlockCount = parser.blockCount;
-              await writeCheckpoint();
-            }
+            await handleBlocks(res.blocks);
           case ChatReasoningDelta():
             // F35：协议级推理内容（reasoning_content）直接作为思考段上报，
             // 不经过 <think> 解析器；与正文分段互不影响。
@@ -954,17 +952,13 @@ class AssistantService {
       visible.write(toolTail.text);
       handle._emit(AssistantTextDelta(toolTail.text, visible.toString()));
     }
-    for (final block in toolTail.blocks) {
-      await handleBlock(block);
-    }
+    await handleBlocks(toolTail.blocks);
     final tail = parser.finish(interrupted: interrupted || errorText != null);
     if (tail.text.isNotEmpty) {
       visible.write(tail.text);
       handle._emit(AssistantTextDelta(tail.text, visible.toString()));
     }
-    for (final block in tail.blocks) {
-      await handleBlock(block);
-    }
+    await handleBlocks(tail.blocks);
       while (pendingEvents.isNotEmpty) {
         handle._emit(pendingEvents.removeAt(0));
       }

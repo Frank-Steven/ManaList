@@ -120,6 +120,47 @@ void main() {
     if (tmp.existsSync()) tmp.deleteSync(recursive: true);
   });
 
+  test('B48 文件夹整选、改名、删除只匹配字面量子树', () async {
+    await migrateToV10(db);
+    for (final path in ['proj_1', 'project%2']) {
+      final neighbor = path.replaceAll(RegExp(r'[_%]'), 'X');
+      final otherCase = path.toUpperCase();
+      final lookalikes = ['$neighbor/pics', '$otherCase/pics', '${path}0/pics'];
+      final visible = ['$path/pics', path, ...lookalikes];
+      for (final folder in visible) {
+        await service.createFolder(folder);
+        await db.insert('files', {
+          'id': folder,
+          'name': 'example.txt',
+          'local_path': 'unused',
+          'source': 'test',
+          'folder': folder,
+          'created_at': 0,
+        });
+      }
+      await db.insert('files', {
+        'id': '$path-hidden',
+        'name': 'hidden.txt',
+        'local_path': 'unused',
+        'source': 'test',
+        'folder': '$path/pics',
+        'hidden': 1,
+        'created_at': 0,
+      });
+
+      expect((await service.filesUnderFolder(path)).map((f) => f.id),
+          unorderedEquals([path, '$path/pics']));
+      final renamed = '$path-renamed';
+      await appDb.renameLibraryFolderTree(path, renamed);
+      expect(await appDb.getLibraryFolders(),
+          containsAll([renamed, '$renamed/pics', ...lookalikes]));
+      expect(await appDb.getLibraryFolders(), isNot(contains('$path/pics')));
+      await appDb.deleteLibraryFolderTree(renamed);
+      expect(await appDb.getLibraryFolders(), containsAll(lookalikes));
+      expect(await appDb.getLibraryFolders(), isNot(contains('$renamed/pics')));
+    }
+  });
+
   test('importFromPath：复制进仓库 + 元数据入库；源不存在返回 null', () async {
     final src = File('${tmp.path}/report.pdf')..writeAsBytesSync([1, 2, 3]);
     final file =

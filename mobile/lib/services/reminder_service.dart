@@ -111,6 +111,16 @@ Future<void> handleReminderResponse(NotificationResponse response) async {
 Future<void> reminderBackgroundResponse(NotificationResponse response) =>
     handleReminderResponse(response);
 
+typedef _ReminderSchedule = ({
+  String taskId,
+  String title,
+  String body,
+  int startAt,
+  String kind,
+  bool fullScreenAllowed,
+  AndroidScheduleMode mode,
+});
+
 /// 本地提醒调度（设计 §0，v2）：有 start_at 的 active 任务在 start_at 时刻
 /// 发一条本地通知（标题 = 任务名）。无时间任务不排。
 ///
@@ -121,15 +131,17 @@ Future<void> reminderBackgroundResponse(NotificationResponse response) =>
 ///   关闭；全屏 intent 未授权时降级为最高优先级 heads-up。
 /// 「完成」把任务置 done（后台 isolate 直接落库），「关闭」仅撤通知。
 ///
-/// 任务增删改/完成/归档由 database.dart 的 tasks 写方法触发 [rescheduleAll]
-/// 全量重排；应用启动时也重排一次（main.dart）。
+/// 启动后首次对账重建提醒，同一进程内任务变化时仅更新有差异的提醒。
 ///
 /// P1-4 / E06：
-/// - 重排不用 cancelAll()，只取消「上次排过的任务提醒」；
+/// - 仅取消已跟踪的任务提醒，避免波及其他本地通知；
 /// - 精确闹钟权限先查询，未授予时降级为 inexactAllowWhileIdle（提醒仍会响，
 ///   可能延迟数分钟），状态由 [exactAlarmsAllowed] 暴露给设置页；
 /// - 整个重排包在 try/catch 中并记录 [lastError]，不再静默失效。
 class ReminderService {
+  @visibleForTesting
+  ReminderService.forTesting() : this._();
+
   ReminderService._();
 
   static final ReminderService instance = ReminderService._();
@@ -155,6 +167,10 @@ class ReminderService {
       FlutterLocalNotificationsPlugin();
 
   bool _initialized = false;
+  Future<void> _rescheduleTail = Future<void>.value();
+
+  // null 表示旧提醒或平台调用失败，下一轮须重试取消。
+  Map<int, _ReminderSchedule?>? _scheduled;
 
   /// 精确闹钟权限（null = 尚未查询）。
   bool? _exactAllowed;
@@ -401,97 +417,103 @@ class ReminderService {
     return out;
   }
 
-  /// 为单个任务排提醒：仅 active + startAt 在未来。返回是否真的排上了。
-  Future<bool> scheduleForTask(Task task, {int? id}) async {
-    if (!_initialized) return false;
-    final nid = id ?? _notificationId(task.id);
-    await _plugin.cancel(nid);
-    if (!shouldScheduleReminder(task,
-        nowMs: DateTime.now().millisecondsSinceEpoch)) {
-      return false;
-    }
-    final startAt = task.startAt!;
-    // 闹钟档的全屏 intent 需要 USE_FULL_SCREEN_INTENT 授权（Android 14+ 默认关），
-    // 未授权时降级为最高优先级 heads-up，提醒仍会响。
-    final fullScreenAllowed = task.remindKind == TaskRemindKind.alarm
-        ? await _canUseFullScreenIntent()
-        : true;
-    await _plugin.zonedSchedule(
-      nid,
-      task.title,
-      task.description?.isNotEmpty == true ? task.description : task.title,
-      tz.TZDateTime.fromMillisecondsSinceEpoch(tz.local, startAt),
-      NotificationDetails(
-        android: androidReminderDetailsFor(task.remindKind,
-            fullScreenIntentAllowed: fullScreenAllowed),
-      ),
-      androidScheduleMode: _scheduleMode,
-      uiLocalNotificationDateInterpretation:
-          UILocalNotificationDateInterpretation.absoluteTime,
-      payload: task.id,
-    );
-    return true;
-  }
+  Future<void> _schedule(int id, _ReminderSchedule reminder) =>
+      _plugin.zonedSchedule(
+        id,
+        reminder.title,
+        reminder.body,
+        tz.TZDateTime.fromMillisecondsSinceEpoch(tz.local, reminder.startAt),
+        NotificationDetails(
+          android: androidReminderDetailsFor(reminder.kind,
+              fullScreenIntentAllowed: reminder.fullScreenAllowed),
+        ),
+        androidScheduleMode: reminder.mode,
+        uiLocalNotificationDateInterpretation:
+            UILocalNotificationDateInterpretation.absoluteTime,
+        payload: reminder.taskId,
+      );
 
-  /// 全量重排：只取消「上次排过的任务提醒」，再按当前任务重排。
-  ///
-  /// 不用 cancelAll()：那会连带清掉 AI 完成通知（P1-4）；
-  /// 失败一律记录到 [lastError] 并 debugPrint，不再静默（P1-5）。
-  Future<void> rescheduleAll() async {
+  /// 启动和任务写入共用队列，避免交叉修改同一组系统闹钟。
+  Future<void> rescheduleAll() =>
+      _rescheduleTail = _rescheduleTail.then((_) => _reconcileReminders());
+
+  Future<void> _reconcileReminders() async {
     if (!_initialized) {
-      // E06：静默早退是 B04「提醒完全不触发」最难定因的一环 —— 初始化失败后本会话
-      // 每次重排都会被这一行吞掉，因此必须走统一留痕（同错只记一次）。
-      recordError('提醒重排被跳过：ReminderService 未初始化',
-          scope: 'reminder.reschedule');
+      recordError('提醒重排被跳过：ReminderService 未初始化', scope: 'reminder.reschedule');
       return;
     }
     _lastError = null;
     try {
       final prefs = await SharedPreferences.getInstance();
-      final prev = prefs.getStringList(_keyScheduledIds) ?? const <String>[];
-      for (final s in prev) {
-        final id = int.tryParse(s);
-        if (id == null) continue;
-        try {
-          await _plugin.cancel(id);
-        } catch (e, st) {
-          AppLog.instance.warn('reminder.cancel', e, st);
-          // 单条取消失败不影响后续
-        }
-      }
-
+      final previousIds = prefs.getStringList(_keyScheduledIds) ?? const [];
+      final current = _scheduled ??= {
+        for (final rawId in previousIds)
+          if (int.tryParse(rawId) case final int id) id: null,
+      };
       await refreshExactAlarms();
+      final mode = _scheduleMode;
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      final tasks = await AppDatabase.instance.getReminderTasks(nowMs: nowMs);
+      final ids = assignNotificationIds(tasks.map((task) => task.id));
+      final fullScreenAllowed = await _canUseFullScreenIntent();
+      final desired = <int, _ReminderSchedule>{
+        for (final task in tasks)
+          if (shouldScheduleReminder(task, nowMs: nowMs))
+            ids[task.id]!: (
+              taskId: task.id,
+              title: task.title,
+              body: task.description?.isNotEmpty == true
+                  ? task.description!
+                  : task.title,
+              startAt: task.startAt!,
+              kind: task.remindKind,
+              fullScreenAllowed:
+                  task.remindKind != TaskRemindKind.alarm || fullScreenAllowed,
+              mode: mode,
+            ),
+      };
 
-      final tasks =
-          await AppDatabase.instance.getTasks(status: TaskStatus.active);
-      final scheduled = <String>[];
-      final ids = assignNotificationIds(tasks.map((t) => t.id));
-      // E06：单条失败不阻塞其余任务，但**汇总成一条**留痕（含失败条数与首个错误），
-      // 避免上千条任务反复失败时把「最近错误」逐条刷满。
+      // E06：单条失败不阻塞其余任务，整轮汇总一条错误记录。
       var failed = 0;
       String? firstFailure;
-      for (final task in tasks) {
+      for (final id in current.keys.toList()) {
+        if (current[id] != null && current[id] == desired[id]) continue;
         try {
-          final id = ids[task.id];
-          if (await scheduleForTask(task, id: id)) {
-            scheduled.add(id.toString());
-          }
+          await _plugin.cancel(id);
+          current.remove(id);
         } catch (e) {
+          // 不覆盖可能仍然存在的旧提醒，同一 ID 留到下一轮重试。
+          current[id] = null;
           failed++;
-          firstFailure ??= '任务「${task.title}」排提醒失败：$e';
+          firstFailure ??= '取消提醒 $id 失败：$e';
         }
       }
-      await prefs.setStringList(_keyScheduledIds, scheduled);
+      for (final entry in desired.entries) {
+        if (current.containsKey(entry.key)) continue;
+        final reminder = entry.value;
+        if (reminder.startAt <= DateTime.now().millisecondsSinceEpoch) continue;
+        try {
+          await _schedule(entry.key, reminder);
+          current[entry.key] = reminder;
+        } catch (e) {
+          // 平台调用可能已部分成功，下一轮先清理该 ID 再重试。
+          current[entry.key] = null;
+          failed++;
+          firstFailure ??= '任务「${reminder.title}」排提醒失败：$e';
+        }
+      }
+      final trackedIds = current.keys.map((id) => id.toString()).toSet();
+      if (!setEquals(previousIds.toSet(), trackedIds)) {
+        await prefs.setStringList(_keyScheduledIds, trackedIds.toList());
+      }
       if (failed > 0) {
         recordError('提醒排程失败 $failed 条，首个：$firstFailure',
             scope: 'reminder.reschedule');
       } else {
-        // 整轮成功：解除同错去重，下一次真失败仍能被记录
         clearErrorDedupe();
       }
     } catch (e, st) {
-      recordError('提醒重排失败', error: e, stack: st,
-          scope: 'reminder.reschedule');
+      recordError('提醒重排失败', error: e, stack: st, scope: 'reminder.reschedule');
     }
   }
 

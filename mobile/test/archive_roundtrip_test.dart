@@ -7,6 +7,8 @@ import 'package:msgrepo_mobile/models/message.dart';
 import 'package:msgrepo_mobile/services/archive_export_service.dart';
 import 'package:msgrepo_mobile/services/archive_import_service.dart';
 import 'package:msgrepo_mobile/services/attachment_store.dart';
+import 'package:msgrepo_mobile/services/database.dart'
+    show createTaskDependenciesTable;
 import 'package:path/path.dart' as p;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
@@ -41,6 +43,7 @@ void main() {
   Future<Database> newDb() async {
     final db = await databaseFactoryFfi.openDatabase(inMemoryDatabasePath);
     await createBaseTables(db);
+    await createTaskDependenciesTable(db);
     await db.execute(
         'CREATE TABLE notebooks(id TEXT PRIMARY KEY, name TEXT NOT NULL, sort INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)');
     return db;
@@ -64,13 +67,59 @@ void main() {
       'is_annual': 0, 'source_message_id': null, 'status': 'archived',
       'created_at': 1002, 'updated_at': 1003, 'parent_id': 't-parent',
     });
-    // 消息：m1 正文带旧版行内 marker（导入侧归一化剥离），m2 纯文本
+    const dependency = {
+      'task_id': 't-parent',
+      'depends_on_task_id': 't-child',
+      'created_at': 1004,
+    };
+    await db1.insert('task_dependencies', dependency);
+
+    final messageBytes = utf8.encode('message attachment payload');
+    final sourceAttachment = File(p.join(attachDirA.path, 'source.png'));
+    await sourceAttachment.writeAsBytes(messageBytes);
+    final local = Attachment(
+      id: 'message-file',
+      kind: Attachment.kindImage,
+      label: 'image.png',
+      bytes: messageBytes.length,
+      access: AttachmentAccess(
+        type: AttachmentAccess.typeLocalPath,
+        value: sourceAttachment.path,
+        mimeType: 'image/png',
+      ),
+    ).toJson();
+    final legacy = {
+      ...local,
+      'access': {
+        ...local['access'] as Map<String, dynamic>,
+        'type': AttachmentAccess.typeContentUri,
+        'legacy_metadata': true,
+      },
+    };
+    final missing = Attachment(
+      id: 'missing-file',
+      kind: Attachment.kindFile,
+      access: AttachmentAccess(
+        type: AttachmentAccess.typeLocalPath,
+        value: p.join(attachDirA.path, 'missing.txt'),
+      ),
+    ).toJson();
+    const link = Attachment(
+      id: 'message-file',
+      kind: Attachment.kindLink,
+      access: AttachmentAccess(
+        type: AttachmentAccess.typeUrl,
+        value: 'https://example.com/image.png',
+      ),
+    );
+
+    // 消息：m1 正文带旧版行内 marker，m2 重复引用同一附件。
     await db1.insert('messages', {
       'id': 'm1', 'package_name': 'com.test', 'app_name': 'Test',
       'channel_id': null, 'conversation_title': '群聊', 'sender': '张三',
       'title': '记得写周报', 'body': '周五前交 ⟦task:$anchorId1⟧',
       'posted_at': 1700000000000, 'capture_type': 'notification',
-      'import_source': null, 'attachments': '[]',
+      'import_source': null, 'attachments': jsonEncode([local, missing]),
       'content_hash': 'stale-hash-m1', // 导入侧应重算，不信任导出值
       'status': 'processed', 'priority': 'red', 'linked_task_id': null,
       'edited_at': null, 'created_at': 2000,
@@ -80,7 +129,8 @@ void main() {
       'channel_id': null, 'conversation_title': null, 'sender': null,
       'title': '无 marker 的正文', 'body': '纯文本',
       'posted_at': 1700000001000, 'capture_type': 'manual',
-      'import_source': null, 'attachments': '[]', 'content_hash': 'hash-m2',
+      'import_source': null, 'attachments': jsonEncode([legacy, link.toJson()]),
+      'content_hash': 'hash-m2',
       'status': 'pending', 'priority': 'none', 'linked_task_id': null,
       'edited_at': 1700000002000, 'created_at': 2001,
     });
@@ -123,6 +173,7 @@ void main() {
     final export = await ArchiveExportService.instance
         .exportArchive(database: db1, outputDir: outDir);
     await db1.close();
+    await sourceAttachment.delete();
 
     // ---- 导入到全新库 ----
     AttachmentStore.debugDirOverride = attachDirB;
@@ -146,6 +197,7 @@ void main() {
     expect(child['parent_id'], 't-parent');
     expect(child['status'], 'archived');
     expect(child['start_at'], 1761900000000);
+    expect(await rows(db2, 'task_dependencies'), [dependency]);
 
     // 消息逐字段一致，唯 content_hash 按 §1.4 重算；
     // v12 归一化：正文中的行内 marker 被剥离（锚点行保留）
@@ -159,6 +211,28 @@ void main() {
         computeContentHash('com.test', '记得写周报', '周五前交', 1700000000000));
     final m2 = messages.singleWhere((m) => m['id'] == 'm2');
     expect(m2['edited_at'], 1700000002000);
+
+    for (final (message, original, untouched) in [
+      (m1, local, missing),
+      (m2, legacy, link.toJson()),
+    ]) {
+      final attachments = jsonDecode(message['attachments'] as String) as List;
+      final restored = attachments.first as Map<String, dynamic>;
+      final access = restored['access'] as Map<String, dynamic>;
+      final restoredPath = access['value'] as String;
+      expect(p.isWithin(attachDirB.path, restoredPath), isTrue);
+      expect(restored, {
+        ...original,
+        'access': {
+          ...original['access'] as Map<String, dynamic>,
+          'value': restoredPath,
+        },
+      });
+      final file = AttachmentStore.instance.resolve(Attachment.fromJson(restored));
+      expect(file, isNotNull);
+      expect(await file!.readAsBytes(), messageBytes);
+      expect(attachments.last, untouched);
+    }
 
     // 笔记：front matter 往返逐字段一致
     final notes = await rows(db2, 'notes');
@@ -209,6 +283,48 @@ void main() {
       await f.writeAsBytes(ZipEncoder().encode(archive));
       return f.path;
     }
+
+    const task = {
+      'id': 't1',
+      'title': '旧存档任务',
+      'kind': 'point',
+      'created_at': 1000,
+      'updated_at': 1000,
+    };
+
+    test('接受没有 task_dependencies.json 的 v1 存档', () async {
+      final db = await newDb();
+      addTearDown(db.close);
+      final path = await zipWith({
+        'manifest.json': '{"format":"msgrepo-archive","version":1}',
+        'tasks.json': jsonEncode([task]),
+      });
+
+      final result =
+          await ArchiveImportService.instance.importArchive(path, database: db);
+      expect(result.tasks, 1);
+      expect((await rows(db, 'tasks')).single['id'], 't1');
+      expect(await rows(db, 'task_dependencies'), isEmpty);
+    });
+
+    test('依赖端点缺失时拒绝导入并回滚任务行', () async {
+      final db = await newDb();
+      addTearDown(db.close);
+      final path = await zipWith({
+        'manifest.json': '{"format":"msgrepo-archive","version":1}',
+        'tasks.json': jsonEncode([task]),
+        'task_dependencies.json': jsonEncode([
+          {'task_id': 't1', 'depends_on_task_id': 'missing', 'created_at': 1001},
+        ]),
+      });
+
+      await expectLater(
+        ArchiveImportService.instance.importArchive(path, database: db),
+        throwsA(isA<ArchiveImportException>()),
+      );
+      expect(await rows(db, 'tasks'), isEmpty);
+      expect(await rows(db, 'task_dependencies'), isEmpty);
+    });
 
     test('缺 manifest 拒绝', () async {
       final db = await newDb();

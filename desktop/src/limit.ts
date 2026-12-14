@@ -18,7 +18,7 @@ export class GateBusyError extends Error {
 export class SerialGate {
   private active = 0;
 
-  private readonly waiting: Array<() => void> = [];
+  private readonly waiting: Array<() => boolean> = [];
 
   constructor(
     private readonly maxConcurrent = 1,
@@ -37,7 +37,8 @@ export class SerialGate {
     return this.waiting.length;
   }
 
-  private acquire(): Promise<void> {
+  private acquire(signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) return Promise.reject(signal.reason);
     if (this.active < this.maxConcurrent) {
       this.active++;
       return Promise.resolve();
@@ -45,22 +46,39 @@ export class SerialGate {
     if (this.waiting.length >= this.maxQueue) {
       return Promise.reject(new GateBusyError());
     }
-    return new Promise<void>((resolve) => this.waiting.push(resolve));
+    return new Promise<void>((resolve, reject) => {
+      const grant = () => {
+        signal?.removeEventListener("abort", onAbort);
+        // An earlier abort listener may release a slot before onAbort runs.
+        if (signal?.aborted) {
+          reject(signal.reason);
+          return false;
+        }
+        resolve();
+        return true;
+      };
+      const onAbort = () => {
+        const index = this.waiting.indexOf(grant);
+        if (index !== -1) this.waiting.splice(index, 1);
+        reject(signal?.reason);
+      };
+      this.waiting.push(grant);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
   }
 
   private release(): void {
-    const next = this.waiting.shift();
-    if (next) {
-      // 槽位直接交接给队首，active 不变
-      next();
-      return;
+    for (let next = this.waiting.shift(); next; next = this.waiting.shift()) {
+      // A granted waiter takes ownership of the slot without changing active.
+      if (next()) return;
     }
     this.active--;
   }
 
   /** 取得一个槽位，返回释放函数；由调用方在响应结束时调用。 */
-  async acquireSlot(): Promise<() => void> {
-    await this.acquire();
+  async acquireSlot(signal?: AbortSignal): Promise<() => void> {
+    // Once granted, the caller owns the slot even if the signal aborts before it resumes.
+    await this.acquire(signal);
     let released = false;
     return () => {
       if (released) return;
@@ -113,7 +131,7 @@ export class GatePool {
   }
 
   /** 取得指定 key 的一个槽位，返回释放函数；由调用方在响应结束时调用。 */
-  acquireSlot(key: string, maxConcurrent?: number): Promise<() => void> {
-    return this.gateFor(key, maxConcurrent).acquireSlot();
+  acquireSlot(key: string, maxConcurrent?: number, signal?: AbortSignal): Promise<() => void> {
+    return this.gateFor(key, maxConcurrent).acquireSlot(signal);
   }
 }

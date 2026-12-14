@@ -99,6 +99,7 @@ class ArchiveImportService {
     }
 
     final tasks = rowsOf('tasks.json');
+    final taskDependencies = rowsOf('task_dependencies.json');
     final messages = rowsOf('messages.json');
     final anchors = rowsOf('anchors.json');
     final filesIndex = rowsOf('library/files.json');
@@ -138,6 +139,8 @@ class ArchiveImportService {
     final existing = Sqflite.firstIntValue(
             await db.rawQuery('SELECT COUNT(*) FROM tasks'))! +
         Sqflite.firstIntValue(
+            await db.rawQuery('SELECT COUNT(*) FROM task_dependencies'))! +
+        Sqflite.firstIntValue(
             await db.rawQuery('SELECT COUNT(*) FROM messages'))! +
         Sqflite.firstIntValue(
             await db.rawQuery('SELECT COUNT(*) FROM notes'))! +
@@ -151,9 +154,10 @@ class ArchiveImportService {
 
     // 3. 文件本体复制进 attachment_store（事务外 IO）：
     //    files 表条目重写 local_path 为新位置、保留原 id（file://id 引用保持有效）；
-    //    message_attachment 条目只落盘不回填 files 表——attachment_store 按
-    //    sha256 命名，同一字节序列重建同一路径，messages.json 里的引用自然复活。
+    //    message_attachment 条目只落盘不回填 files 表；按存档 id 记录实际落盘路径，
+    //    用于将消息附件从原安装目录迁到当前安装目录。
     final fileRows = <Map<String, Object?>>[];
+    final restoredPaths = <String, String>{};
     for (final f in filesIndex) {
       final id = f['id'];
       final zipPath = f['path'];
@@ -174,13 +178,15 @@ class ArchiveImportService {
         mimeType: f['mime_type'] as String?,
         fileName: f['name'] as String?,
       );
+      final localPath = att.access.value;
+      restoredPaths[id] = localPath;
       if (f['source'] == 'message_attachment') continue;
       fileRows.add({
         'id': id,
         'name': f['name'] as String? ?? id,
         'mime_type': f['mime_type'],
         'size': f['size'],
-        'local_path': att.access.value,
+        'local_path': localPath,
         'source': f['source'] as String? ?? 'user_upload',
         'created_at': (f['created_at'] as num?)?.toInt() ??
             DateTime.now().millisecondsSinceEpoch,
@@ -188,7 +194,8 @@ class ArchiveImportService {
     }
 
     // 4. 单事务入库（§5.3-3）：notebooks/chapters → notes → files →
-    //    tasks → messages（content_hash 按 §1.4 重算）→ anchors。全量保留原 id。
+    //    tasks → task_dependencies → messages（重算 content_hash）→ anchors。
+    //    全量保留原 id。
     await db.transaction((txn) async {
       for (final r in notebooks) {
         await txn.insert('notebooks', r);
@@ -205,10 +212,22 @@ class ArchiveImportService {
       for (final r in tasks) {
         await txn.insert('tasks', r);
       }
+      // v18 的依赖表没有声明外键；两端必须属于本次恢复的任务。
+      final taskIds = {for (final r in tasks) r['id']};
+      for (final r in taskDependencies) {
+        final taskId = r['task_id'];
+        final prerequisiteId = r['depends_on_task_id'];
+        if (!taskIds.contains(taskId) || !taskIds.contains(prerequisiteId)) {
+          throw ArchiveImportException('任务依赖 $taskId → $prerequisiteId 的端点缺失');
+        }
+        await txn.insert('task_dependencies', r);
+      }
       for (final r in messages) {
         await txn.insert('messages', {
           ...r,
-          'attachments': jsonEncode(r['attachments'] ?? const []),
+          'attachments': jsonEncode(
+            _restoreAttachmentPaths(r['attachments'], restoredPaths),
+          ),
           'content_hash': computeContentHash(
             r['package_name'] as String? ?? '',
             r['title'] as String? ?? '',
@@ -266,6 +285,29 @@ class ArchiveImportService {
       anchors: anchors.length,
       warnings: warnings,
     );
+  }
+
+  /// 只改已落盘附件的访问路径，保留原始 JSON 中的其他元数据。
+  static Object _restoreAttachmentPaths(
+    Object? attachments,
+    Map<String, String> restoredPaths,
+  ) {
+    if (attachments is! List) return attachments ?? const [];
+    return attachments.map((attachment) {
+      if (attachment is! Map) return attachment;
+      final path = restoredPaths[attachment['id']];
+      final access = attachment['access'];
+      if (path == null || access is! Map) return attachment;
+      final type = access['type'];
+      if (type != AttachmentAccess.typeLocalPath &&
+          type != AttachmentAccess.typeContentUri) {
+        return attachment;
+      }
+      return {
+        ...attachment,
+        'access': {...access, 'value': path},
+      };
+    }).toList();
   }
 
   /// 解析笔记 .md 的 front matter（导出侧 _noteMarkdown 的逆操作）：

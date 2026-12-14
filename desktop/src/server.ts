@@ -276,12 +276,15 @@ export function createServer(opts: ServerOptions): http.Server {
       if (req.method === "POST" && pathname === "/v1/chat") {
         if (!isAuthorized(req, opts.pairing.token))
           return sendJson(res, 401, { error: "unauthorized" });
+        const isSocketClosed = () => res.destroyed || res.socket?.destroyed === true;
         let parsed: unknown;
         try {
           parsed = JSON.parse(await readBody(req));
         } catch {
+          if (isSocketClosed()) return;
           return sendJson(res, 400, { error: "invalid JSON body" });
         }
+        if (isSocketClosed()) return;
         if (!validateChat(parsed)) {
           return sendJson(res, 400, {
             error: "invalid chat request",
@@ -297,110 +300,131 @@ export function createServer(opts: ServerOptions): http.Server {
 
         // 同一模型后端默认串行（本地单槽推理进程扛不住并发），不同后端并行；
         // 2026-12：模型配置 maxConcurrent > 1 时按配置放行多会话并发。
-        let releaseSlot: (() => void) | null = null;
+        const controller = new AbortController();
+        const isDetached = () => controller.signal.aborted || isSocketClosed();
+        let releaseSlot: (() => void) | undefined;
+        const onClose = () => {
+          controller.abort();
+          releaseSlot?.();
+        };
+        res.once("close", onClose);
         try {
           releaseSlot = await gates.acquireSlot(
             modelId,
             opts.models.modelFor(modelId)?.maxConcurrent,
+            controller.signal,
           );
-        } catch (e) {
-          if (e instanceof GateBusyError) {
+          if (isDetached()) {
+            // close may have run after the grant, before releaseSlot was assigned.
+            res.off("close", onClose);
+            releaseSlot();
+            return;
+          }
+
+          const startedAt = Date.now();
+          console.log(`[chat] 对话 ${body.conversationId} → 模型 ${modelId}（${body.messages.length} 条消息）`);
+          res.writeHead(200, {
+            "Content-Type": "text/event-stream; charset=utf-8",
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+          });
+          // 立即冲刷响应头：首 token 可能耗时数秒，客户端对建立连接有超时限制
+          res.flushHeaders();
+          // O07（2026-11-03）：合并 SSE 写入，但**不合并帧**。
+          // 每个事件仍是独立的一段 `data: {...}\n\n`（客户端按行解析，语义不变），
+          // 只是把窗口内的多帧攒成一次 res.write —— 省掉每 token 一次 Writable/socket 写入。
+          const kWriteBatchMs = 16;
+          let pendingFrames = "";
+          let batchTimer: NodeJS.Timeout | null = null;
+          const flushFrames = () => {
+            if (batchTimer) {
+              clearTimeout(batchTimer);
+              batchTimer = null;
+            }
+            if (!pendingFrames || isDetached()) return;
+            const chunk = pendingFrames;
+            pendingFrames = "";
+            try {
+              res.write(chunk);
+            } catch {
+              // 客户端已断开：忽略写入错误
+            }
+          };
+          // 断开后别让定时器继续持有缓冲
+          res.on("close", () => {
+            if (batchTimer) {
+              clearTimeout(batchTimer);
+              batchTimer = null;
+            }
+            pendingFrames = "";
+          });
+          const send = (event: ChatEvent) => {
+            if (isDetached()) return;
+            pendingFrames += `data: ${JSON.stringify(event)}\n\n`;
+            if (!batchTimer) batchTimer = setTimeout(flushFrames, kWriteBatchMs);
+          };
+          // B10/B11：desktop 侧独立解析该模型的能力（模型名 + 配置的 vision 三态），
+          // 未确认/关闭时丢弃图片，避免把 image parts 发给不支持的端点。
+          const modelConfig = opts.models.modelFor(modelId);
+          // B12：不能直接用 modelConfig.vision —— 旧配置的 false 是「默认值」而不是用户意图。
+          const visionSupport = resolveVisionSupport(
+            modelConfig?.model ?? "",
+            configuredVision(modelConfig),
+          );
+          try {
+            await provider.chat(buildProviderMessages(body, visionAllowsImages(visionSupport)), {
+              onToken: (delta) => send({ type: "token_delta", delta }),
+              onReasoning: (delta) => send({ type: "reasoning_delta", delta }),
+              reasoning: body.reasoning,
+              // F40：真实 token 用量（只有上游给了才回调）——追加进同一个帧缓冲，
+              // done 在同一缓冲末尾，天然保证 usage 先于 done 发出。
+              onUsage: (u) =>
+                send({
+                  type: "usage",
+                  promptTokens: u.promptTokens,
+                  completionTokens: u.completionTokens,
+                  totalTokens: u.totalTokens,
+                  ...(u.cachedPromptTokens === undefined
+                    ? {}
+                    : { cachedPromptTokens: u.cachedPromptTokens }),
+                }),
+            });
+            send({ type: "done" });
+            console.log(`[chat] 完成：${modelId}，耗时 ${((Date.now() - startedAt) / 1000).toFixed(1)}s`);
+          } catch (err) {
+            // B36：错误事件必须可操作——带上模型 id 与上游地址，手机端才能判断
+            // 「是哪个模型/哪个 baseUrl 挂了」，而不是只看到一句含糊的原始异常。
+            const rawError = err instanceof Error ? err.message : String(err);
+            const failedModel = opts.models.models.find((m) => m.id === modelId);
+            const failedTarget = failedModel
+              ? [failedModel.provider, failedModel.baseUrl]
+                  .filter((v) => typeof v === "string" && v.length > 0)
+                  .join(" ")
+              : "";
+            const errorText = `模型调用失败：${modelId}${
+              failedTarget ? `（${failedTarget}）` : ""
+            }— ${rawError}`;
+            send({ type: "error", error: errorText });
+            console.log(`[chat] 失败：${modelId}：${String(err)}`);
+          }
+          // 收尾前强制冲刷：done/error 不等 16ms 窗口（且已按序追加在缓冲末尾）
+          flushFrames();
+          if (!isDetached()) res.end();
+          return;
+        } catch (err) {
+          res.off("close", onClose);
+          releaseSlot?.();
+          if (isDetached()) return;
+          if (!releaseSlot && err instanceof GateBusyError) {
             res.setHeader("Retry-After", "5");
             return sendJson(res, 429, { error: "busy", retryAfter: 5 });
           }
-          throw e;
+          if (res.headersSent) {
+            res.destroy();
+            return;
+          }
+          throw err;
         }
-        res.on("close", () => releaseSlot?.());
-
-        const startedAt = Date.now();
-        console.log(`[chat] 对话 ${body.conversationId} → 模型 ${modelId}（${body.messages.length} 条消息）`);
-        res.writeHead(200, {
-          "Content-Type": "text/event-stream; charset=utf-8",
-          "Cache-Control": "no-cache",
-          "X-Accel-Buffering": "no",
-        });
-        // 立即冲刷响应头：首 token 可能耗时数秒，客户端对建立连接有超时限制
-        res.flushHeaders();
-        // O07（2026-11-03）：合并 SSE 写入，但**不合并帧**。
-        // 每个事件仍是独立的一段 `data: {...}\n\n`（客户端按行解析，语义不变），
-        // 只是把窗口内的多帧攒成一次 res.write —— 省掉每 token 一次 Writable/socket 写入。
-        const kWriteBatchMs = 16;
-        let pendingFrames = "";
-        let batchTimer: NodeJS.Timeout | null = null;
-        const flushFrames = () => {
-          if (batchTimer) {
-            clearTimeout(batchTimer);
-            batchTimer = null;
-          }
-          if (!pendingFrames) return;
-          const chunk = pendingFrames;
-          pendingFrames = "";
-          try {
-            res.write(chunk);
-          } catch {
-            // 客户端已断开：忽略写入错误
-          }
-        };
-        // 断开后别让定时器继续持有缓冲
-        res.on("close", () => {
-          if (batchTimer) {
-            clearTimeout(batchTimer);
-            batchTimer = null;
-          }
-          pendingFrames = "";
-        });
-        const send = (event: ChatEvent) => {
-          pendingFrames += `data: ${JSON.stringify(event)}\n\n`;
-          if (!batchTimer) batchTimer = setTimeout(flushFrames, kWriteBatchMs);
-        };
-        // B10/B11：desktop 侧独立解析该模型的能力（模型名 + 配置的 vision 三态），
-        // 未确认/关闭时丢弃图片，避免把 image parts 发给不支持的端点。
-        const modelConfig = opts.models.modelFor(modelId);
-        // B12：不能直接用 modelConfig.vision —— 旧配置的 false 是「默认值」而不是用户意图。
-        const visionSupport = resolveVisionSupport(
-          modelConfig?.model ?? "",
-          configuredVision(modelConfig),
-        );
-        try {
-          await provider.chat(buildProviderMessages(body, visionAllowsImages(visionSupport)), {
-            onToken: (delta) => send({ type: "token_delta", delta }),
-            onReasoning: (delta) => send({ type: "reasoning_delta", delta }),
-            reasoning: body.reasoning,
-            // F40：真实 token 用量（只有上游给了才回调）——追加进同一个帧缓冲，
-            // done 在同一缓冲末尾，天然保证 usage 先于 done 发出。
-            onUsage: (u) =>
-              send({
-                type: "usage",
-                promptTokens: u.promptTokens,
-                completionTokens: u.completionTokens,
-                totalTokens: u.totalTokens,
-                ...(u.cachedPromptTokens === undefined
-                  ? {}
-                  : { cachedPromptTokens: u.cachedPromptTokens }),
-              }),
-          });
-          send({ type: "done" });
-          console.log(`[chat] 完成：${modelId}，耗时 ${((Date.now() - startedAt) / 1000).toFixed(1)}s`);
-        } catch (err) {
-          // B36：错误事件必须可操作——带上模型 id 与上游地址，手机端才能判断
-          // 「是哪个模型/哪个 baseUrl 挂了」，而不是只看到一句含糊的原始异常。
-          const rawError = err instanceof Error ? err.message : String(err);
-          const failedModel = opts.models.models.find((m) => m.id === modelId);
-          const failedTarget = failedModel
-            ? [failedModel.provider, failedModel.baseUrl]
-                .filter((v) => typeof v === "string" && v.length > 0)
-                .join(" ")
-            : "";
-          const errorText = `模型调用失败：${modelId}${
-            failedTarget ? `（${failedTarget}）` : ""
-          }— ${rawError}`;
-          send({ type: "error", error: errorText });
-          console.log(`[chat] 失败：${modelId}：${String(err)}`);
-        }
-        // 收尾前强制冲刷：done/error 不等 16ms 窗口（且已按序追加在缓冲末尾）
-        flushFrames();
-        res.end();
-        return;
       }
 
       sendJson(res, 404, { error: "not found" });

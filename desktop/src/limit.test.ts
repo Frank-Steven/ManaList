@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import { test } from "node:test";
 
 import { GateBusyError, GatePool, SerialGate } from "./limit.js";
@@ -64,6 +65,86 @@ test("acquireSlot 重复调用释放函数只释放一次", async () => {
   release();
   release();
   assert.equal(gate.activeCount, 0);
+});
+
+test("B49: aborting a queued waiter frees capacity and preserves FIFO", async () => {
+  const pool = new GatePool(1, 3);
+  const gate = pool.gateFor("model");
+  const releaseA = await pool.acquireSlot("model");
+  const first = pool.acquireSlot("model");
+  const canceled = new AbortController();
+  const aborted = pool.acquireSlot("model", undefined, canceled.signal);
+  const third = pool.acquireSlot("model");
+  assert.equal(gate.queuedCount, 3);
+  assert.equal(getEventListeners(canceled.signal, "abort").length, 1);
+  await assert.rejects(pool.acquireSlot("model"), GateBusyError);
+
+  const rejection = assert.rejects(aborted, { name: "AbortError" });
+  canceled.abort();
+  assert.equal(gate.activeCount, 1);
+  assert.equal(gate.queuedCount, 2);
+  assert.equal(getEventListeners(canceled.signal, "abort").length, 0);
+  const fourth = pool.acquireSlot("model");
+  assert.equal(gate.queuedCount, 3);
+  await rejection;
+
+  releaseA();
+  const releaseFirst = await first;
+  assert.equal(gate.queuedCount, 2);
+  releaseFirst();
+  const releaseThird = await third;
+  assert.equal(gate.queuedCount, 1);
+  releaseThird();
+  (await fourth)();
+  assert.equal(gate.queuedCount, 0);
+  assert.equal(gate.activeCount, 0);
+});
+
+test("B49: an already aborted signal consumes no slot or queue capacity", async () => {
+  const gate = new SerialGate(1, 1);
+  const signal = AbortSignal.abort();
+  await assert.rejects(gate.acquireSlot(signal), { name: "AbortError" });
+  assert.equal(gate.activeCount, 0);
+  assert.equal(gate.queuedCount, 0);
+});
+
+test("B49: abort after grant leaves the slot with the recipient until released", async () => {
+  const gate = new SerialGate(1, 2);
+  const releaseA = await gate.acquireSlot();
+  const controller = new AbortController();
+  const b = gate.acquireSlot(controller.signal);
+  const c = gate.acquireSlot();
+
+  releaseA(); // Grant B synchronously, then abort before its awaiting caller resumes.
+  assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+  controller.abort();
+  const releaseB = await b;
+  assert.equal(gate.activeCount, 1);
+  assert.equal(gate.queuedCount, 1);
+  releaseB();
+  releaseB();
+  const releaseC = await c;
+  assert.equal(gate.activeCount, 1);
+  assert.equal(gate.queuedCount, 0);
+  releaseC();
+  assert.equal(gate.activeCount, 0);
+});
+
+test("B49: release during abort dispatch skips the canceled queue head", async () => {
+  const gate = new SerialGate(1, 2);
+  const releaseA = await gate.acquireSlot();
+  const controller = new AbortController();
+  controller.signal.addEventListener("abort", releaseA, { once: true });
+  const b = gate.acquireSlot(controller.signal);
+  const c = gate.acquireSlot();
+
+  const rejection = assert.rejects(b, { name: "AbortError" });
+  controller.abort();
+  await rejection;
+  assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+  (await c)();
+  assert.equal(gate.activeCount, 0);
+  assert.equal(gate.queuedCount, 0);
 });
 
 test("GatePool：不同 key 并行，同一 key 串行", async () => {

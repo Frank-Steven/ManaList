@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
+import { request, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -9,6 +11,7 @@ import { PairingManager } from "./auth.js";
 import { createServer } from "./server.js";
 import { ModelManager, type ModelListEntry } from "./models.js";
 import type { Config } from "./config.js";
+import type { ChatOptions, ProviderChatMessage } from "./ai/provider.js";
 import type { ChatEvent } from "./types.js";
 
 // v3 路由测试：/v1/models、/v1/models/reload、/v1/chat（mock provider），
@@ -31,6 +34,7 @@ let config: Config = {
   defaultModelId: "mock-1",
 };
 
+const models = new ModelManager(() => config, 500);
 const auth = () => ({ Authorization: `Bearer ${pairing.token}` });
 
 before(async () => {
@@ -38,7 +42,7 @@ before(async () => {
     host: "127.0.0.1",
     port: 0,
     pairing,
-    models: new ModelManager(() => config, 500),
+    models,
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const addr = server.address() as AddressInfo;
@@ -413,4 +417,92 @@ test("F40 mock provider 不给 usage → 完全不出现 usage 帧（向后兼�
   const events = await readSse(res);
   assert.equal(events.some((e) => e.type === "usage"), false, "无 usage 时不得出现 usage 帧");
   assert.deepEqual(events.at(-1), { type: "done" });
+});
+
+test("B49 /v1/chat: a disconnected B never starts while A holds the slot and C follows", { timeout: 5000 }, async (t) => {
+  const provider = models.providerFor("mock-1");
+  assert.ok(provider);
+  let finishA!: () => void;
+  const held = new Promise<void>((resolve) => {
+    finishA = resolve;
+  });
+  const calls: string[] = [];
+  t.mock.method(provider, "chat", async (messages: ProviderChatMessage[], options?: ChatOptions) => {
+    const name = String(messages.at(-1)?.content);
+    calls.push(name);
+    if (name === "A") await held;
+    options?.onToken?.(name);
+    return name;
+  });
+
+  const headers = { "Content-Type": "application/json", ...auth() };
+  const body = (name: string) => JSON.stringify({
+    conversationId: `b49-${name}`,
+    modelConfigId: "mock-1",
+    messages: [{ role: "user", content: name }],
+    stream: true,
+  });
+  const url = `${base}/v1/chat`;
+  const signal = t.signal;
+  const chat = (name: string) => fetch(url, { method: "POST", headers, body: body(name), signal });
+  let b: ReturnType<typeof request> | undefined;
+  try {
+    const a = await chat("A"); // Headers are flushed while the provider is still blocked.
+    assert.equal(a.status, 200);
+    assert.deepEqual(calls, ["A"]);
+
+    // Register after the route's body reader so it reaches the gate before this resolves.
+    const bRead = new Promise<ServerResponse>((resolve) => {
+      server.once("request", (req, res) => req.once("end", () => resolve(res)));
+    });
+    b = request(url, { method: "POST", headers, signal });
+    b.on("error", () => {}); // ClientRequest emits an error on the intentional disconnect.
+    b.end(body("B"));
+    const bResponse = await bRead;
+    const bClosed = once(bResponse, "close", { signal });
+    assert.equal(bResponse.headersSent, false);
+    b.destroy();
+    await bClosed;
+
+    const cRead = new Promise<void>((resolve) => {
+      server.once("request", (req) => req.once("end", resolve));
+    });
+    const c = chat("C");
+    await cRead;
+    assert.deepEqual(calls, ["A"]);
+    finishA();
+
+    assert.deepEqual((await readSse(a)).at(-1), { type: "done" });
+    const cResponse = await c;
+    assert.equal(cResponse.status, 200);
+    assert.deepEqual(await readSse(cResponse), [{ type: "token_delta", delta: "C" }, { type: "done" }]);
+    assert.deepEqual(calls, ["A", "C"]);
+  } finally {
+    finishA();
+    b?.destroy();
+  }
+});
+
+test("B49 /v1/chat: a response setup error releases the slot", { timeout: 5000 }, async (t) => {
+  const chat = () => fetch(base + "/v1/chat", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...auth() },
+    body: JSON.stringify({
+      conversationId: "b49-setup",
+      messages: [{ role: "user", content: "hi" }],
+      stream: true,
+    }),
+    signal: t.signal,
+  });
+
+  server.prependOnceListener("request", (_req, res) => {
+    t.mock.method(res, "flushHeaders", () => {
+      throw new Error("simulated SSE setup error");
+    });
+  });
+  await assert.rejects(chat(), { message: "fetch failed" });
+
+  const next = await chat();
+  assert.equal(next.status, 200);
+  assert.deepEqual((await readSse(next)).at(-1), { type: "done" });
 });
