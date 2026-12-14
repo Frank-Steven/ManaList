@@ -75,6 +75,7 @@ Future<void> createBaseTables(Database db) async {
   await createOpLogTable(db);
   // v18：任务依赖表（deleteTasks / 删除快照会查它）
   await createTaskDependenciesTable(db);
+  await migrateToV20(db);
 }
 
 Future<void> insertMessage(Database db, String id, String body) =>

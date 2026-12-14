@@ -358,6 +358,29 @@ Future<void> migrateToV19(DatabaseExecutor db) async {
         "ALTER TABLE tasks ADD COLUMN remind_kind TEXT NOT NULL DEFAULT 'notification'");
   }
 }
+/// v20 保存分拣调用的目标集合、每条消息的完成标记和简短失败原因。
+Future<void> migrateToV20(DatabaseExecutor db) async {
+  await db.execute('''
+    CREATE TABLE IF NOT EXISTS assistant_triage_targets (
+      call_id TEXT NOT NULL,
+      conversation_id TEXT NOT NULL,
+      batch_id TEXT NOT NULL,
+      message_id TEXT NOT NULL,
+      position INTEGER NOT NULL,
+      complete INTEGER NOT NULL DEFAULT 0,
+      failure TEXT,
+      PRIMARY KEY (call_id, message_id)
+    )
+  ''');
+  await db.execute('''
+    CREATE INDEX IF NOT EXISTS idx_triage_targets_conversation
+    ON assistant_triage_targets(conversation_id)
+  ''');
+  await db.execute('''
+    CREATE INDEX IF NOT EXISTS idx_triage_targets_batch
+    ON assistant_triage_targets(batch_id)
+  ''');
+}
 
 /// op_log 建表（crdt.md §2.2/§7，DB v12）。onCreate 与 v12 迁移共用。
 Future<void> createOpLogTable(DatabaseExecutor db) async {

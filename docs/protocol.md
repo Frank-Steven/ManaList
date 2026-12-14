@@ -1,8 +1,18 @@
-> 已被 docs/design-v2.md 取代，保留作历史参考。
+> 历史文档。本文所述协议已由 [v2 设计](design-v2.md) 取代。
 
-# 同步协议
+# 旧版批处理同步协议
 
-手机（客户端）与电脑（服务端）之间的全部通信。机器可校验的定义见 `shared/schemas/sync-request.schema.json` 与 `sync-response.schema.json`。
+本文记录早期手机客户端与电脑服务端之间的批处理同步协议。旧协议的机器可校验定义保留作历史参考。[`sync-request.schema.json`](../shared/schemas/sync-request.schema.json) · [`sync-response.schema.json`](../shared/schemas/sync-response.schema.json)
+
+v3 运行时，手机端助理通过电脑服务对话时使用 `POST /v1/chat`。对应的请求与响应定义分别为 [`chat-request.schema.json`](../shared/schemas/chat-request.schema.json) 和 [`chat-response.schema.json`](../shared/schemas/chat-response.schema.json)。
+
+桌面端实现见 [`desktop/src/server.ts`](../desktop/src/server.ts)。[v3 重构说明](refactor-v3.md) 将旧 sync schema 标为 `superseded`，对话协议见 [v3 设计](design-v3.md)。
+
+### v3 共享契约的维护范围
+
+- `/v1/chat` 的请求、流式响应和桌面模型配置使用 [`chat-request.schema.json`](../shared/schemas/chat-request.schema.json)、[`chat-response.schema.json`](../shared/schemas/chat-response.schema.json) 和 [`model-config.schema.json`](../shared/schemas/model-config.schema.json)。
+- 桌面端用 Ajv 校验 chat 请求与模型配置。回环测试也用 Ajv 逐条校验真实 SSE 响应。修改事件或字段时，同时维护 [`types.ts`](../desktop/src/types.ts) 中使用该字段的类型、对应 Dart 解码，以及相应协议回归。当前由两端手写类型和映射，暂不引入代码生成。
+- 两份旧同步 schema 保留供历史文档引用。对象和存档 schema 保留各自已有用途。
 
 ## 传输层
 

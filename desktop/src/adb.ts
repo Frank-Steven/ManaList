@@ -68,11 +68,10 @@ export interface DeviceScan {
  * - serial = 首个空白分隔字段；
  * - 忽略 header（List of devices attached）、daemon 提示（`* daemon ...`）、
  *   adb server 版本提示与 error 行；
- * - state 由**首个可判定行**决定（与旧「先命中先返回」一致）：device → ok，
- *   unauthorized → unauthorized。
+ * - 任一设备已授权即返回 ok。只有没有可用设备但出现待授权设备时才返回 unauthorized。
  */
 export function parseDevicesList(output: string): DeviceScan {
-  let state: DeviceState | null = null;
+  let needsAuthorization = false;
   const devices: DeviceInfo[] = [];
   for (const raw of output.split(/\r?\n/)) {
     const line = raw.trim();
@@ -82,19 +81,15 @@ export function parseDevicesList(output: string): DeviceScan {
     if (line.startsWith("adb server")) continue; // 版本不匹配提示
     if (line.startsWith("error:")) continue;
     const parts = line.split(/\s+/);
-    const serial = parts[0];
+    const [serial, status] = parts;
     if (!serial) continue;
-    const isDevice = /\s+device\b/.test(line);
-    const isUnauthorized = /\bunauthorized\b/.test(line);
-    if (state === null) {
-      if (isDevice) state = "ok";
-      else if (isUnauthorized) state = "unauthorized";
-    }
-    if (!isDevice) continue;
+    if (status === "unauthorized") needsAuthorization = true;
+    if (status !== "device") continue;
     const modelMatch = /\bmodel:(\S+)/.exec(line);
     devices.push({ serial, model: modelMatch?.[1] ?? "未知型号" });
   }
-  return { state: state ?? "absent", devices };
+  const state = devices.length > 0 ? "ok" : needsAuthorization ? "unauthorized" : "absent";
+  return { state, devices };
 }
 
 /**

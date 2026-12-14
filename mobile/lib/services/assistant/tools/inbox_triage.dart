@@ -357,6 +357,14 @@ class InboxTriage {
   /// 校验 scope 参数（details §4：首版只支持 status + limit，上限 50）。
   /// 通过返回 null，否则返回失败原因（供 proposal_service 校验器调用）。
   static String? validateScope(Map<String, dynamic> args) {
+    if (args.containsKey('retryOf')) {
+      final retryOf = args['retryOf'];
+      if (retryOf is! String || retryOf.trim().isEmpty || retryOf.length > 256) {
+        return 'retryOf 须为原分拣批次标识';
+      }
+      if (args.containsKey('scope')) return 'retryOf 与 scope 不可同时使用';
+      return null;
+    }
     final scope = args['scope'];
     if (scope is! Map) return '缺少必填参数: scope';
     final status = scope['status'] ?? MessageStatus.pending;
@@ -386,124 +394,143 @@ class InboxTriage {
     List<String>? selectedMessageIds,
   }) async {
     final db = AppDatabase.instance;
-    final scope = (args['scope'] as Map).cast<String, dynamic>();
-    final status = scope['status'] as String? ?? MessageStatus.pending;
-    final limit = (scope['limit'] as num?)?.toInt() ?? kTriageMaxLimit;
-
-    final selected = selectedMessageIds ?? const <String>[];
-    final List<Message> messages;
-    if (selected.isEmpty) {
-      messages = await db.getMessages(status: status, limit: limit);
-    } else {
-      // B15：范围 = 选中集合本身（未选消息一律不进 triage）。
-      messages = await db.getMessagesByIds(selected);
+    final retryOf = args['retryOf'] as String?;
+    final callId = retryOf ?? idPrefix;
+    final selected = selectedMessageIds?.toSet() ?? const <String>{};
+    var targets = await db.getTriageTargets(conversationId, callId);
+    if (targets.isEmpty) {
+      if (retryOf != null) return '本对话中没有可重试的分拣批次。';
+      if (await db.hasLegacyTriageProposals(batchId, idPrefix)) {
+        return '旧版分拣批次没有可恢复的进度，请检查旧提案后重新发起分拣。';
+      }
+      final scope = (args['scope'] as Map).cast<String, dynamic>();
+      final status = scope['status'] as String? ?? MessageStatus.pending;
+      final limit = (scope['limit'] as num?)?.toInt() ?? kTriageMaxLimit;
+      final messages = selected.isEmpty
+          ? await db.getMessages(status: status, limit: limit)
+          : await db.getMessagesByIds(selected.toList());
+      if (messages.isEmpty) {
+        return selected.isEmpty
+            ? '范围内没有 $status 消息，未产生提案。'
+            : '选中的 ${selected.length} 条消息已不存在，未产生提案。';
+      }
+      targets = await db.createTriageTargets(
+          conversationId, batchId, callId, messages.map((m) => m.id));
     }
-    if (messages.isEmpty) {
-      return selected.isEmpty
-          ? '范围内没有 $status 消息，未产生提案。'
-          : '选中的 ${selected.length} 条消息已不存在，未产生提案。';
-    }
 
-    // 子调用沿用当前对话绑定的模型配置（details §4-2）
+    final missing = [
+      for (final target in targets)
+        if (!target.complete &&
+            (selected.isEmpty || selected.contains(target.messageId)))
+          target.messageId,
+    ];
+    final byId = {
+      for (final message in await db.getMessagesByIds(missing)) message.id: message,
+    };
     final modelConfigId =
         (await db.getConversationById(conversationId))?.modelConfigId;
-
-    var seq = 0;
-    var created = 0;
-    // A01：被兜底丢弃的非行动草稿数（回复/查询模板、无时间无交付物）。
-    var droppedDrafts = 0;
-    Future<void> addProposal(
-        String tool, Map<String, dynamic> payload, String summary) async {
-      final id = '${idPrefix}_t${seq++}';
-      if (await db.getProposalById(id) != null) return; // 重放去重
-      await db.insertProposal(ChangeProposal(
-        id: id,
-        conversationId: conversationId,
-        batchId: batchId,
-        tool: tool,
-        summary: summary,
-        payload: payload,
-        status: ProposalStatus.pending,
-        createdAt: DateTime.now().millisecondsSinceEpoch,
-      ));
-      created++;
-    }
-
-    Future<void> proposePriority(Message m, String priority, String reason) {
-      if (priority == m.priority) return Future.value(); // 与现状一致不产提案
-      final suffix = reason.isEmpty ? '' : '（$reason）';
-      return addProposal(
-        ToolNames.messageSetPriority,
-        {'messageId': m.id, 'priority': priority},
-        '把消息「${m.title}」标为 $priority$suffix',
-      );
-    }
-
-    // 1. junk 规则本地预过滤：命中直接产 junk 提案，不调模型（省 token）
     final toEval = <Message>[];
     var junkHits = 0;
-    for (final m in messages) {
-      final hit = junkRuleHit(m);
-      if (hit != null) {
-        junkHits++;
-        await proposePriority(m, MessagePriority.junk, hit);
+    var created = 0;
+    var droppedDrafts = 0;
+    final originalBatch = targets.first.batchId;
+
+    Future<void> complete(Message message, String priority, String reason,
+        [List<TriageTaskDraft> drafts = const []]) async {
+      final proposals = <ChangeProposal>[];
+      final messageKey = base64Url.encode(utf8.encode(message.id));
+      void addProposal(String key, String tool, Map<String, dynamic> payload,
+          String summary) {
+        proposals.add(ChangeProposal(
+          id: '${callId}_m${messageKey}_$key',
+          conversationId: conversationId,
+          batchId: originalBatch,
+          tool: tool,
+          summary: summary,
+          payload: payload,
+          createdAt: DateTime.now().millisecondsSinceEpoch,
+        ));
+      }
+
+      if (priority != message.priority) {
+        final suffix = reason.isEmpty ? '' : '（$reason）';
+        addProposal('priority', ToolNames.messageSetPriority,
+            {'messageId': message.id, 'priority': priority},
+            '把消息「${message.title}」标为 $priority$suffix');
+      }
+      for (var i = 0; i < drafts.length; i++) {
+        final draft = drafts[i];
+        if (shouldDropTriageTaskDraft(draft)) {
+          droppedDrafts++;
+          continue;
+        }
+        addProposal('task$i', ToolNames.taskCreate, {
+          'title': draft.title,
+          if (draft.description != null && draft.description!.isNotEmpty)
+            'description': draft.description,
+          'kind': draft.kind,
+          if (draft.startAt != null) 'startAt': _fmtLocal(draft.startAt!),
+          if (draft.endAt != null) 'endAt': _fmtLocal(draft.endAt!),
+          'priority': draft.priority,
+        }, '新建任务「${draft.title}」（来自消息「${message.title}」）');
+      }
+      created += await db.completeTriageTarget(
+          conversationId, callId, message.id, proposals);
+    }
+
+    for (final id in missing) {
+      final message = byId[id];
+      if (message == null) {
+        await db.failTriageTarget(conversationId, callId, id, '消息已不存在');
+        continue;
+      }
+      final hit = junkRuleHit(message);
+      if (hit == null) {
+        toEval.add(message);
       } else {
-        toEval.add(m);
+        junkHits++;
+        await complete(message, MessagePriority.junk, hit);
       }
     }
 
-    // 2. 其余按 10 条/批组子调用；单批失败不拖垮整轮
-    var evalFailed = 0;
     for (var i = 0; i < toEval.length; i += kTriageBatchSize) {
-      final batch = toEval.sublist(i,
-          i + kTriageBatchSize > toEval.length ? toEval.length : i + kTriageBatchSize);
+      final batch = toEval.skip(i).take(kTriageBatchSize).toList();
       Map<String, TriageEvalResult> results;
       try {
         results = await _evalBatch(batch, modelConfigId);
-      } catch (_) {
-        evalFailed += batch.length;
+      } catch (error) {
+        final reason = error is AiException && error.message.startsWith('模型输出')
+            ? '模型输出无法解析'
+            : '模型子调用失败（${error.runtimeType}）';
+        for (final message in batch) {
+          await db.failTriageTarget(conversationId, callId, message.id, reason);
+        }
         continue;
       }
-      // 3. 逐条映射为提案
-      for (final m in batch) {
-        final r = results[m.id];
-        if (r == null) {
-          evalFailed++;
+      for (final message in batch) {
+        final result = results[message.id];
+        if (result == null) {
+          await db.failTriageTarget(
+              conversationId, callId, message.id, '模型未返回该消息的评估');
           continue;
         }
-        await proposePriority(m, r.priority, r.reason);
-        for (final d in r.taskDrafts) {
-          // A01：无时间/无交付物的「回复X」「查…回X」草稿一律不落提案
-          //（提示词已收紧，这里是不依赖模型服从的确定性兜底）。
-          if (shouldDropTriageTaskDraft(d)) {
-            droppedDrafts++;
-            continue;
-          }
-          await addProposal(
-            ToolNames.taskCreate,
-            {
-              'title': d.title,
-              if (d.description != null && d.description!.isNotEmpty)
-                'description': d.description,
-              'kind': d.kind,
-              if (d.startAt != null) 'startAt': _fmtLocal(d.startAt!),
-              if (d.endAt != null) 'endAt': _fmtLocal(d.endAt!),
-              'priority': d.priority,
-            },
-            '新建任务「${d.title}」（来自消息「${m.title}」）',
-          );
-        }
+        await complete(message, result.priority, result.reason, result.taskDrafts);
       }
     }
 
-    // 4. 对话汇总（details §4-4）
-    final buf = StringBuffer('inbox.triage 完成：范围内 ${messages.length} 条消息');
+    final current = await db.getTriageTargets(conversationId, callId);
+    final failed = current.where((target) => target.failure != null).length;
+    final incomplete = current.where((target) => !target.complete).length;
+    final buf = StringBuffer('inbox.triage 完成：范围内 ${targets.length} 条消息');
     if (junkHits > 0) buf.write('，其中 $junkHits 条命中垃圾规则（未调模型）');
-    if (evalFailed > 0) buf.write('，$evalFailed 条评估失败');
+    if (failed > 0) buf.write('，$failed 条评估失败');
     if (droppedDrafts > 0) buf.write('，丢弃 $droppedDrafts 条非行动草稿');
     buf.write(created > 0
         ? '。产生 $created 条提案，请到待确认区审批。'
         : '，未产生提案。');
+    if (incomplete > 0) {
+      buf.write(' 如需重试未完成消息，使用 inbox.triage 的 retryOf 参数：$callId。');
+    }
     return buf.toString();
   }
 

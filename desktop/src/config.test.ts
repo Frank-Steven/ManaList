@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 
-import { loadConfig } from "./config.js";
+import { loadConfig, saveUserConfig } from "./config.js";
 
-// v3 配置加载：default.json ← local.json ← 追加覆盖文件；models 按 id 合并（design-v3 §6.2）。
+// v3 配置加载：default.json ← local.json ← 追加覆盖文件；手写 models 按 id 合并，管理快照完整替换。
 // 注意：仓库里存在 config/local.json（local-gemma 覆盖），断言只关心相对变化，不假设其不存在。
 
 const tmp = mkdtempSync(path.join(os.tmpdir(), "linkmodel-config-"));
@@ -47,6 +47,58 @@ test("models 按 id 合并：同 id 字段级浅合并，新 id 追加", () => {
   assert.equal(gemma.model, "gemma-custom");
   assert.equal(gemma.provider, "openai-compat", "未覆盖的字段保留默认值");
   assert.ok(cfg.models.some((m) => m.id === "mock-x"));
+});
+
+test("保存的模型快照记住删除，后续手写覆盖仍按 id 合并", () => {
+  const kept = {
+    id: "snapshot-kept",
+    name: "Kept",
+    provider: "mock",
+    baseUrl: "",
+    model: "mock-chat",
+  } as const;
+  const inheritedPath = writeOverride("snapshot-inherited.json", {
+    models: [{ ...kept, apiKeyEnv: "INHERITED_KEY" }],
+  });
+  const inherited = loadConfig([inheritedPath]);
+  const userSettings = { host: "127.0.0.2", port: 9010, custom: { label: "keep" } };
+  const userPath = writeOverride("snapshot-user.json", userSettings);
+  saveUserConfig(userPath, { ...inherited, models: [kept], defaultModelId: kept.id });
+
+  const reloaded = loadConfig([inheritedPath, userPath]);
+  assert.deepEqual(reloaded.models, [kept]);
+  assert.equal(reloaded.defaultModelId, kept.id);
+  assert.equal(reloaded.host, userSettings.host);
+  assert.equal(reloaded.port, userSettings.port);
+  assert.deepEqual(Reflect.get(reloaded, "custom"), userSettings.custom);
+  assert.equal("modelsMode" in reloaded, false);
+  assert.deepEqual(JSON.parse(readFileSync(userPath, "utf8")), {
+    ...userSettings,
+    models: [kept],
+    modelsMode: "replace",
+    defaultModelId: kept.id,
+  });
+
+  const added = { ...kept, id: "snapshot-added", name: "Added" };
+  const laterPath = writeOverride("snapshot-later.json", {
+    models: [{ id: kept.id, model: "mock-updated" }, added],
+    port: 9011,
+  });
+  const layered = loadConfig([inheritedPath, userPath, laterPath]);
+  assert.deepEqual(layered.models, [{ ...kept, model: "mock-updated" }, added]);
+  assert.equal(layered.port, 9011);
+});
+
+test("空模型快照清空继承列表，手写空数组仍保留继承列表", () => {
+  const base = loadConfig();
+  const userPath = writeOverride("snapshot-empty.json", { models: [] });
+  assert.deepEqual(loadConfig([userPath]).models, base.models);
+
+  saveUserConfig(userPath, { ...base, models: [], defaultModelId: "" });
+  const reloaded = loadConfig([userPath]);
+  assert.deepEqual(reloaded.models, []);
+  assert.equal(reloaded.defaultModelId, "");
+  assert.equal("modelsMode" in reloaded, false);
 });
 
 test("多个覆盖文件按顺序应用", () => {

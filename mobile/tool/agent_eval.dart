@@ -21,14 +21,22 @@ import 'package:msgrepo_mobile/services/assistant/think_parser.dart';
 import 'package:msgrepo_mobile/services/assistant/tool_parser.dart';
 import 'package:msgrepo_mobile/services/assistant/tool_spec.dart';
 
-void main(List<String> args) async {
-  final opts = _Opts.parse(args);
+Future<void> main(List<String> args) async => exit(await runAgentEval(args));
+
+Future<int> runAgentEval(List<String> args) async {
+  late final _Opts opts;
+  try {
+    opts = _Opts.parse(args);
+  } on FormatException catch (error) {
+    stderr.writeln(error.message);
+    return 2;
+  }
   final cases = _loadCases(opts.casesPath)
       .where((c) => opts.filter == null || c.id == opts.filter)
       .toList();
   if (cases.isEmpty) {
     stderr.writeln('没有匹配的用例（cases=${opts.casesPath}, filter=${opts.filter}）');
-    exit(2);
+    return 2;
   }
 
   final preamble = systemPreambleWithConvention(
@@ -75,8 +83,7 @@ void main(List<String> args) async {
     'totals': {
       'cases': results.length,
       'passed': passed,
-      'parseErrors':
-          results.fold<int>(0, (s, r) => s + r.parseErrors),
+      'parseErrors': results.fold<int>(0, (s, r) => s + r.parseErrors),
       'pseudoLeak': results.where((r) => r.pseudoLeak).length,
     },
     'cases': [
@@ -96,11 +103,11 @@ void main(List<String> args) async {
         },
     ],
   };
-  await File(opts.outPath).writeAsString(
-      const JsonEncoder.withIndent('  ').convert(report));
+  await File(opts.outPath)
+      .writeAsString(const JsonEncoder.withIndent('  ').convert(report));
   stdout.writeln('明细已写入 ${opts.outPath}');
   // 约定：任何用例失败以非零退出（CI / 回归门禁可接）
-  exit(passed == results.length ? 0 : 1);
+  return passed == results.length ? 0 : 1;
 }
 
 class _Opts {
@@ -130,8 +137,7 @@ class _Opts {
 
     final variant = opt('variant', 'disclosure');
     if (variant != 'disclosure' && variant != 'full') {
-      stderr.writeln('--variant 只能是 disclosure | full');
-      exit(2);
+      throw const FormatException('--variant 只能是 disclosure | full');
     }
     return _Opts(
       endpoint: opt('endpoint', 'http://localhost:8080'),
@@ -140,9 +146,8 @@ class _Opts {
       casesPath: opt('cases', 'tool/eval_cases.json'),
       outPath: opt('out', 'tool/eval_results_$variant.json'),
       timeoutSecs: int.tryParse(opt('timeout', '600')) ?? 600,
-      filter: args.contains('--filter')
-          ? args[args.indexOf('--filter') + 1]
-          : null,
+      filter:
+          args.contains('--filter') ? args[args.indexOf('--filter') + 1] : null,
     );
   }
 }
@@ -201,31 +206,59 @@ List<_Case> _loadCases(String path) {
         accept: [
           for (final alt in (e['accept'] as List?) ?? const [])
             [
-              for (final x in alt as List)
-                (x as Map).cast<String, dynamic>(),
+              for (final x in alt as List) (x as Map).cast<String, dynamic>(),
             ],
         ],
       ),
   ];
 }
 
-/// 期望调用多重集匹配：每个期望块找一个「工具同名且 args 超集」的未消耗块。
-/// args 期望项 '<any>' = 键存在且非 null；其余按 JSON 深比较。
-bool _matches(List<Map<String, dynamic>> expect, List<ParsedToolBlock> blocks) {
-  final remaining = List<ParsedToolBlock>.of(blocks);
-  for (final e in expect) {
-    final tool = e['tool'];
-    final args = (e['args'] as Map?)?.cast<String, dynamic>() ?? const {};
-    final idx = remaining.indexWhere((b) {
-      if (b.tool != tool || b.args == null) return false;
-      return args.entries.every((en) {
-        final actual = b.args![en.key];
-        if (en.value == '<any>') return actual != null;
-        return jsonEncode(actual) == jsonEncode(en.value);
+/// 对期望与实际工具调用做一一匹配，允许重排和实际参数为超集。
+/// `<any>` 要求对应键存在且非 null，其余按现有 JSON 值比较。
+bool matchesToolCalls(
+  List<Map<String, dynamic>> expected,
+  List<ParsedToolBlock> actual,
+) {
+  if (expected.length != actual.length) return false;
+
+  final candidates = expected.map((call) {
+    final tool = call['tool'];
+    final args = (call['args'] as Map?)?.cast<String, dynamic>() ?? const {};
+    bool matches(ParsedToolBlock block) {
+      final values = block.args;
+      if (block.tool != tool || block.parseError != null || values == null) {
+        return false;
+      }
+      return args.entries.every((arg) {
+        final value = values[arg.key];
+        return arg.value == '<any>'
+            ? value != null
+            : jsonEncode(value) == jsonEncode(arg.value);
       });
-    });
-    if (idx < 0) return false;
-    remaining.removeAt(idx);
+    }
+
+    return [
+      for (var i = 0; i < actual.length; i++)
+        if (matches(actual[i])) i,
+    ];
+  }).toList();
+
+  // 为宽泛期望重新寻找候选，避免它占住严格期望唯一能用的实际调用。
+  final ownerByActual = List<int?>.filled(actual.length, null);
+  bool assign(int expectedIndex, Set<int> visited) {
+    for (final actualIndex in candidates[expectedIndex]) {
+      if (!visited.add(actualIndex)) continue;
+      final owner = ownerByActual[actualIndex];
+      if (owner == null || assign(owner, visited)) {
+        ownerByActual[actualIndex] = expectedIndex;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  for (var i = 0; i < candidates.length; i++) {
+    if (!assign(i, <int>{})) return false;
   }
   return true;
 }
@@ -280,12 +313,29 @@ Future<_CaseResult> _runCase(
       rawOutput: 'HTTP ${resp.statusCode}: ${resp.body}',
     );
   }
-  final body = jsonDecode(utf8.decode(resp.bodyBytes)) as Map;
-  final choices = body['choices'] as List? ?? const [];
-  final message =
-      choices.isEmpty ? const {} : (choices.first as Map)['message'] as Map? ?? const {};
-  final raw = (message['content'] as String? ?? '') +
-      ((message['reasoning_content'] as String?) ?? '');
+  late final String raw;
+  try {
+    final body = jsonDecode(utf8.decode(resp.bodyBytes));
+    final choices = body is Map ? body['choices'] : null;
+    final first = choices is List && choices.isNotEmpty ? choices.first : null;
+    final message = first is Map ? first['message'] : null;
+    final content = message is Map ? message['content'] : null;
+    if (content is! String || content.trim().isEmpty) {
+      throw const FormatException('缺少非空 choices[0].message.content');
+    }
+    // 独立 reasoning_content 不参与面向用户的工具调用评分。
+    raw = content;
+  } on FormatException catch (e) {
+    return _CaseResult(
+      pass: false,
+      blocks: const [],
+      parseErrors: 0,
+      pseudoLeak: false,
+      latencyMs: sw.elapsedMilliseconds,
+      visibleText: '',
+      rawOutput: '响应异常: $e',
+    );
+  }
 
   // 与生产同一条解析链：先剥 <think>，再抽工具块。
   final think = ThinkTagParser();
@@ -307,10 +357,12 @@ Future<_CaseResult> _runCase(
   final visibleText = visible.toString();
   final parseErrors = blocks.where((b) => b.parseError != null).length;
   // 伪调用泄漏：上屏文本里仍残留 call:tool.name{...}（parser 未抽出的）
-  final pseudoLeak =
-      RegExp(r'call:[a-z]+\.[a-z_]+\{').hasMatch(visibleText);
-  final pass = _matches(c.expect, blocks) ||
-      c.accept.any((alt) => _matches(alt, blocks));
+  final pseudoLeak = RegExp(r'call:[a-z]+\.[a-z_]+\{').hasMatch(visibleText);
+  final hasAnswer = visibleText.trim().isNotEmpty || blocks.isNotEmpty;
+  final pass = hasAnswer &&
+      !pseudoLeak &&
+      (matchesToolCalls(c.expect, blocks) ||
+          c.accept.any((alt) => matchesToolCalls(alt, blocks)));
   return _CaseResult(
     pass: pass,
     blocks: blocks,

@@ -263,14 +263,21 @@ class TaskDeletionSnapshot {
       };
 }
 
+typedef TriageTarget = ({
+  String messageId,
+  String batchId,
+  bool complete,
+  String? failure,
+});
+
 class AppDatabase {
   AppDatabase._();
 
   /// 列表默认上限（P3-8）：超出时调用方应提示「仅显示前 N 条」而不是静默截断。
   static const defaultMessageLimit = 500;
 
-  /// 库结构版本（2026-12：v19 增 tasks.remind_kind 定时提醒档位）。
-  static const dbVersion = 19;
+  /// v20 增加助手分拣进度。
+  static const dbVersion = 20;
 
   /// B46：撤销备份 TTL（与 UndoService 的 10 秒撤销窗口一致）。
   static const undoBackupTtl = Duration(seconds: 10);
@@ -502,6 +509,9 @@ class AppDatabase {
       // 存量任务默认 notification = 既有行为（到 startAt 一条普通通知）。
       await migrateToV19(db);
     }
+    if (oldVersion < 20) {
+      await migrateToV20(db);
+    }
   }
 
   /// 拆分系统折叠通知留下的存量消息：body 形如 "[5条]周辰羽: 。"、
@@ -594,6 +604,7 @@ class AppDatabase {
     await migrateToV16(db);
     // v18 起初始建库直接带上任务依赖表（父子任务 → 依赖任务）
     await createTaskDependenciesTable(db);
+    await migrateToV20(db);
   }
 
   /// v2 数据层建表（设计 §1.1 messages、§1.2 tasks、§1.3 笔记三级）。
@@ -1583,6 +1594,21 @@ class AppDatabase {
     ];
   }
 
+  /// 依赖关系图的节点：参与依赖边的非归档任务，不受列表分页限制。
+  Future<List<Task>> getTaskDependencyGraphTasks() async {
+    final db = await database;
+    final rows = await db.rawQuery('''
+      SELECT t.* FROM tasks t
+      WHERE t.id IN (
+        SELECT task_id FROM task_dependencies
+        UNION
+        SELECT depends_on_task_id FROM task_dependencies
+      ) AND t.status != ?
+      ORDER BY t.start_at IS NULL, t.start_at ASC
+    ''', [TaskStatus.archived]);
+    return rows.map(Task.fromRow).toList();
+  }
+
   /// 本任务依赖的任务（需先完成），按开始时间升序。
   Future<List<Task>> getTaskDependencies(String taskId) async {
     final db = await database;
@@ -2316,6 +2342,8 @@ class AppDatabase {
     await db.transaction((txn) async {
       await txn.delete('chat_messages',
           where: 'conversation_id = ?', whereArgs: [id]);
+      await txn.delete('assistant_triage_targets',
+          where: 'conversation_id = ?', whereArgs: [id]);
       await txn.update('change_proposals', {'conversation_id': null},
           where: 'conversation_id = ?', whereArgs: [id]);
       await txn.delete('conversations', where: 'id = ?', whereArgs: [id]);
@@ -2376,8 +2404,12 @@ class AppDatabase {
     if (ids.isEmpty) return;
     final db = await database;
     final placeholders = List.filled(ids.length, '?').join(',');
-    await db.delete('chat_messages',
-        where: 'id IN ($placeholders)', whereArgs: ids);
+    await db.transaction((txn) async {
+      await txn.delete('assistant_triage_targets',
+          where: 'batch_id IN ($placeholders)', whereArgs: ids);
+      await txn.delete('chat_messages',
+          where: 'id IN ($placeholders)', whereArgs: ids);
+    });
   }
 
   /// 撤销这些 assistant 批次里仍 pending 的提案（编辑/撤回/重试联动，
@@ -2527,6 +2559,87 @@ class AppDatabase {
     final db = await database;
     await db.delete('assistant_turn_checkpoints',
         where: 'conversation_id = ?', whereArgs: [conversationId]);
+  }
+
+  // ---- Q05/Q06：分拣调用的固定范围与每条目标的完成状态 ----
+
+  Future<List<TriageTarget>> getTriageTargets(
+      String conversationId, String callId) async {
+    return _readTriageTargets(await database, conversationId, callId);
+  }
+
+  Future<List<TriageTarget>> _readTriageTargets(
+      DatabaseExecutor db, String conversationId, String callId) async {
+    final rows = await db.query('assistant_triage_targets',
+        where: 'call_id = ? AND conversation_id = ?',
+        whereArgs: [callId, conversationId],
+        orderBy: 'position ASC');
+    return [
+      for (final row in rows)
+        (
+          messageId: row['message_id'] as String,
+          batchId: row['batch_id'] as String,
+          complete: row['complete'] == 1,
+          failure: row['failure'] as String?,
+        ),
+    ];
+  }
+
+  Future<List<TriageTarget>> createTriageTargets(String conversationId,
+      String batchId, String callId, Iterable<String> ids) async {
+    final db = await database;
+    return db.transaction((txn) async {
+      final existing = await _readTriageTargets(txn, conversationId, callId);
+      if (existing.isNotEmpty) return existing;
+      final batch = txn.batch();
+      var position = 0;
+      for (final id in ids.toSet()) {
+        batch.insert('assistant_triage_targets', {
+          'call_id': callId,
+          'conversation_id': conversationId,
+          'batch_id': batchId,
+          'message_id': id,
+          'position': position++,
+        });
+      }
+      await batch.commit(noResult: true);
+      return _readTriageTargets(txn, conversationId, callId);
+    });
+  }
+
+  Future<bool> hasLegacyTriageProposals(String batchId, String callId) async {
+    final db = await database;
+    final prefix = '${callId}_t';
+    final rows = await db.query('change_proposals',
+        columns: ['id'],
+        where: 'batch_id = ? AND substr(id, 1, ?) = ?',
+        whereArgs: [batchId, prefix.length, prefix],
+        limit: 1);
+    return rows.isNotEmpty;
+  }
+
+  Future<int> completeTriageTarget(String conversationId, String callId,
+      String messageId, List<ChangeProposal> proposals) async {
+    final db = await database;
+    return db.transaction((txn) async {
+      final claimed = await txn.update('assistant_triage_targets',
+          {'complete': 1, 'failure': null},
+          where: 'call_id = ? AND conversation_id = ? AND message_id = ? AND complete = 0',
+          whereArgs: [callId, conversationId, messageId]);
+      if (claimed == 0) return 0;
+      for (final proposal in proposals) {
+        await txn.insert('change_proposals', _proposalToRow(proposal));
+      }
+      return proposals.length;
+    });
+  }
+
+  Future<void> failTriageTarget(String conversationId, String callId,
+      String messageId, String reason) async {
+    final db = await database;
+    await db.update('assistant_triage_targets', {'failure': reason},
+        where: 'call_id = ? AND conversation_id = ? AND message_id = ? AND complete = 0',
+        whereArgs: [callId, conversationId, messageId]);
   }
 
   Future<void> insertProposal(ChangeProposal proposal) async {

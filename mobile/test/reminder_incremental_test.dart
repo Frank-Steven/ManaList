@@ -107,6 +107,42 @@ void main() {
     expect(changes, [('cancel', one)]);
   });
 
+  for (final size in [4, 128, 1024]) {
+    test('O11: $size 条提醒中编辑单条，只更新一个系统提醒', () async {
+      await put('one');
+      final batch = db.batch();
+      for (var i = 1; i < size; i++) {
+        final id = 'seed-$i';
+        batch.insert('tasks', {
+          'id': id,
+          'title': id,
+          'kind': TaskKind.point,
+          'priority': TaskPriority.normal,
+          'start_at': startAt + i,
+          'status': TaskStatus.active,
+          'created_at': 0,
+          'updated_at': 0,
+        });
+      }
+      await batch.commit(noResult: true);
+      await service.rescheduleAll();
+      expect(changes, hasLength(size));
+      expect(changes.map((change) => change.$2).toSet(), hasLength(size));
+
+      for (var i = 0; i < 5; i++) {
+        changes.clear();
+        await update('one', {'title': 'edited $i'});
+        await service.rescheduleAll();
+        expect(changes, [('cancel', one), ('zonedSchedule', one)]);
+      }
+      changes.clear();
+      await update('one', {'updated_at': 100});
+      await service.rescheduleAll();
+      expect(changes, isEmpty);
+      expect(service.lastError, isNull);
+    });
+  }
+
   test('冷启动重建旧排程，权限变化更新现存排程', () async {
     await put('one');
     final prefs = await SharedPreferences.getInstance();

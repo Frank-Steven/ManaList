@@ -186,8 +186,8 @@ const List<ToolSpec> kToolSpecs = [
     description: '对指定范围的未处理消息批量评估（垃圾规则本地预过滤 + 模型分批评估），'
         '产出一组 message.set_priority / task.create 提案到待确认区；'
         '本身不直接改任何数据',
-    paramsDoc: 'scope(必填): {status: 仅支持 "pending", limit: 1..50（默认50，'
-        '超过50会报错，请分批调用）}',
+    paramsDoc: 'scope: {status: 仅支持 "pending", limit: 1..50（默认50，'
+        '超过50会报错，请分批调用）}。重试原批次时只传 retryOf（汇总中的批次标识），不传 scope。',
     example: '{"tool":"inbox.triage","args":{"scope":{"status":"pending","limit":50}}}',
   ),
   // 渐进披露入口（2026-12 强脚手架）：常驻说明书，目录里的低频工具经它取详情。

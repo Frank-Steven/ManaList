@@ -18,6 +18,27 @@
     },
     {
       "type": "object",
+      "required": ["type", "delta"],
+      "properties": {
+        "type": { "const": "reasoning_delta" },
+        "delta": { "type": "string" }
+      },
+      "description": "模型的推理文本增量，与正文 token_delta 分开传输"
+    },
+    {
+      "type": "object",
+      "required": ["type", "promptTokens", "completionTokens", "totalTokens"],
+      "properties": {
+        "type": { "const": "usage" },
+        "promptTokens": { "type": "number", "minimum": 0 },
+        "completionTokens": { "type": "number", "minimum": 0 },
+        "totalTokens": { "type": "number", "minimum": 0 },
+        "cachedPromptTokens": { "type": "number", "minimum": 0 }
+      },
+      "description": "上游提供用量时在 done 前发送，缓存命中量可缺省"
+    },
+    {
+      "type": "object",
       "required": ["type", "proposalId", "tool", "args"],
       "properties": {
         "type": { "const": "proposal" },

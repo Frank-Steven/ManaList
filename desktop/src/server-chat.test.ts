@@ -6,8 +6,10 @@ import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
+import { Ajv2020 } from "ajv/dist/2020.js";
 
 import { PairingManager } from "./auth.js";
+import { readSharedJson } from "./registry.js";
 import { createServer } from "./server.js";
 import { ModelManager, type ModelListEntry } from "./models.js";
 import type { Config } from "./config.js";
@@ -121,13 +123,20 @@ test("POST /v1/chat 未知 modelConfigId → 400", async () => {
   assert.match(((await res.json()) as { error: string }).error, /未知模型配置/);
 });
 
-/** 读取 SSE 流，解析全部 data: 事件。 */
+const ajv = new Ajv2020({ allErrors: true, strict: false, validateFormats: false });
+const validateChatEvent = ajv.compile(readSharedJson("schemas/chat-response.schema.json") as object);
+
+/** 读取 SSE 并逐条按共享响应契约校验。 */
 async function readSse(res: Response): Promise<ChatEvent[]> {
   const text = await res.text();
   return text
     .split("\n")
     .filter((l) => l.startsWith("data: "))
-    .map((l) => JSON.parse(l.slice(6)) as ChatEvent);
+    .map((l) => {
+      const event: unknown = JSON.parse(l.slice(6));
+      assert.ok(validateChatEvent(event), ajv.errorsText(validateChatEvent.errors));
+      return event as ChatEvent;
+    });
 }
 
 test("POST /v1/chat（mock）：SSE 逐条 token_delta，done 收尾", async () => {
@@ -336,6 +345,7 @@ test("F40 /v1/chat：上游给 usage → SSE 在 done 之前发 usage 帧", asyn
     req.resume();
     req.on("end", () => {
       res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: "先理解问题" } }] })}\n\n`);
       res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "你好" } }] })}\n\n`);
       res.write(
         `data: ${JSON.stringify({
@@ -387,6 +397,10 @@ test("F40 /v1/chat：上游给 usage → SSE 在 done 之前发 usage 帧", asyn
       totalTokens?: number;
     };
     assert.equal(last.type, "usage", "usage 帧必须紧跟 done 之前");
+    assert.deepEqual(events.find((event) => event.type === "reasoning_delta"), {
+      type: "reasoning_delta",
+      delta: "先理解问题",
+    });
     assert.equal(last.promptTokens, 200);
     assert.equal(last.completionTokens, 40);
     assert.equal(last.totalTokens, 240);

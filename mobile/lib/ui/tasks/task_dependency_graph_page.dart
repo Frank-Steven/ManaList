@@ -67,18 +67,10 @@ class _TaskDependencyGraphPageState extends State<TaskDependencyGraphPage> {
 
   Future<void> _load() async {
     final db = AppDatabase.instance;
-    final tasks = (await db.getTasks())
-        .where((t) => t.status != TaskStatus.archived)
-        .toList();
+    final tasks = await db.getTaskDependencyGraphTasks();
     final edges = await db.getTaskDependencyEdges();
-    // 只保留至少参与一条边的任务；两端不全的边忽略
-    final connected = <String>{
-      for (final (t, d) in edges) ...[t, d],
-    };
-    final nodes = {
-      for (final t in tasks)
-        if (connected.contains(t.id)) t.id: t,
-    };
+    final nodes = {for (final t in tasks) t.id: t};
+    // 两端不全的边忽略；仍保留另一端可见的节点。
     final keptEdges = [
       for (final e in edges)
         if (nodes.containsKey(e.$1) && nodes.containsKey(e.$2)) e,

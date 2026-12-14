@@ -101,14 +101,14 @@ test("多设备：首个可判定行为 ok，列表含全部 device，缺 model 
   assert.equal(scan.devices[1].model, "M3");
 });
 
-test("先 unauthorized 后 device：state 取首个可判定行（unauthorized）", () => {
+test("先 unauthorized 后 device：可用设备仍使扫描状态为 ok", () => {
   const out = [
     HEADER,
     "devB       unauthorized usb:1-2",
     "devC       device model:M3",
   ].join("\n");
   const scan = parseDevicesList(out);
-  assert.equal(scan.state, "unauthorized");
+  assert.equal(scan.state, "ok");
   assert.deepEqual(scan.devices.map((d) => d.serial), ["devC"]);
 });
 
