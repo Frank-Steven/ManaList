@@ -84,6 +84,15 @@
             </intent-filter>
         </receiver>
 
+        <!-- B58：通知动作按钮（sticky/alarm 的完成 / 关闭）由插件的
+             ActionBroadcastReceiver 承接；插件 17.2.4 README「To use notification
+             actions」要求在 <application> 内声明 exported="false"。漏声明则点按
+             无任何反应（通知不撤、任务不变、应用侧零日志）；回归守卫见
+             test/manifest_receivers_test.dart。 -->
+        <receiver
+            android:name="com.dexterous.flutterlocalnotifications.ActionBroadcastReceiver"
+            android:exported="false"/>
+
         <meta-data
             android:name="flutterEmbedding"
             android:value="2"/>

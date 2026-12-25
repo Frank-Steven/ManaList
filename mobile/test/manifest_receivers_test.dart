@@ -11,6 +11,10 @@ import 'package:flutter_test/flutter_test.dart';
 /// 只有真机上才暴露（B04 卡住多轮的真因，见 work/reports/b04-trace.md）。
 ///
 /// 这些是纯声明式配置，Dart 单测无法执行到，因此这里用静态断言把回归挡在代码级。
+///
+/// B58（2026-12-25）：通知动作按钮（sticky/alarm 的完成 / 关闭）还需要
+/// `ActionBroadcastReceiver`（插件 README「To use notification actions」）；
+/// 漏声明时点按无反应（通知不撤、任务状态不变、应用侧零日志）。
 void main() {
   // `flutter test` 的工作目录是包根（repo/mobile），因此用相对路径读取真清单。
   const manifestPath = 'android/app/src/main/AndroidManifest.xml';
@@ -63,7 +67,17 @@ void main() {
     expect(block, contains('android.intent.action.QUICKBOOT_POWERON'));
   });
 
-  test('两个 receiver 都写在 <application> 内，且开机权限已声明', () {
+  test('通知动作的 ActionBroadcastReceiver 已声明', () {
+    final block = receiverBlock(
+        'com.dexterous.flutterlocalnotifications.ActionBroadcastReceiver');
+    expect(block, isNotEmpty,
+        reason: '缺 ActionBroadcastReceiver：sticky/alarm 的「完成 / 关闭」动作广播'
+            '无处投递，点按后通知不撤、任务状态不变（B58）');
+    expect(block, contains('android:exported="false"'),
+        reason: '插件 17.2.4 README「To use notification actions」要求 exported="false"');
+  });
+
+  test('三个 receiver 都写在 <application> 内，且开机权限已声明', () {
     final appStart = manifest.indexOf('<application');
     final appEnd = manifest.indexOf('</application>');
     expect(appStart, greaterThanOrEqualTo(0));
@@ -72,6 +86,7 @@ void main() {
     for (final className in const [
       'com.dexterous.flutterlocalnotifications.ScheduledNotificationReceiver',
       'com.dexterous.flutterlocalnotifications.ScheduledNotificationBootReceiver',
+      'com.dexterous.flutterlocalnotifications.ActionBroadcastReceiver',
     ]) {
       final at = manifest.indexOf(className);
       expect(at, greaterThan(appStart), reason: '$className 必须在 <application> 之后');
