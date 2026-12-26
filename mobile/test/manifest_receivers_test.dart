@@ -102,4 +102,27 @@ void main() {
         reason: 'READ_SMS 已随消息导入功能整体移除（design-v3 §3.2），'
             '重新加回意味着短信读取代码死灰复燃');
   });
+
+  // ---- B59（2026-12-26）：release 资源压缩保留按名称引用的通知图标 ----
+  // 插件 17.2.4 README「Release build configuration」要求用 res/raw/keep.xml
+  // 保留通知图标；release 缺 @drawable/ic_notification 会让 initialize() 抛
+  // invalid_icon，整个提醒链路失效。这里只防源文件遗漏/改名漂移，最终资源
+  // 是否存在仍以 release APK 的 aapt2 dump resources 为准。
+  const keepPath = 'android/app/src/main/res/raw/keep.xml';
+  const reminderSourcePath = 'lib/services/reminder_service.dart';
+
+  test('resource shrink keep: ic_notification 被精确保留', () {
+    final f = File(keepPath);
+    expect(f.existsSync(), isTrue,
+        reason: '缺 res/raw/keep.xml：release 会被 R8 裁掉通知图标（B59）');
+    final xml = f.readAsStringSync();
+    expect(xml, contains('xmlns:tools="http://schemas.android.com/tools"'));
+    expect(xml, contains('tools:keep="@drawable/ic_notification"'));
+  });
+
+  test('ReminderService 的默认图标名与 keep 清单一致', () {
+    final source = File(reminderSourcePath).readAsStringSync();
+    expect(source, contains("@drawable/ic_notification"),
+        reason: '初始化图标改名时必须同步更新 res/raw/keep.xml');
+  });
 }
