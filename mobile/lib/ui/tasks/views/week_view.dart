@@ -654,12 +654,20 @@ class WeekViewState extends State<WeekView>
               : h == 0
                   ? 2
                   : h * kWeekHourHeight - 8,
-          child: Text(
-            '${h.toString().padLeft(2, '0')}:00',
-            textAlign: TextAlign.right,
-            maxLines: 1,
-            softWrap: false,
-            style: style,
+          child: Align(
+            key: ValueKey('week-axis-$h'),
+            alignment: Alignment.centerRight,
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.centerRight,
+              child: Text(
+                '${h.toString().padLeft(2, '0')}:00',
+                textAlign: TextAlign.right,
+                maxLines: 1,
+                softWrap: false,
+                style: style,
+              ),
+            ),
           ),
         ),
     ];

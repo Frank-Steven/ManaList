@@ -1,11 +1,13 @@
 import 'dart:ui' show Tristate;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:msgrepo_mobile/models/task.dart';
 import 'package:msgrepo_mobile/services/app_ui_state.dart';
 import 'package:msgrepo_mobile/services/database.dart';
 import 'package:msgrepo_mobile/ui/tasks/task_detail_panel.dart';
+import 'package:msgrepo_mobile/ui/tasks/task_list_view.dart';
 import 'package:msgrepo_mobile/ui/tasks/task_schedule_view.dart';
 import 'package:msgrepo_mobile/ui/tasks/task_tile.dart';
 import 'package:msgrepo_mobile/ui/tasks/tasks_page.dart';
@@ -640,7 +642,8 @@ void main() {
     });
   });
 
-  testWidgets('360dp + 1.3 字号：6 页签等分不溢出，可切到周视图仍无异常', (tester) async {
+  testWidgets('360dp + 1.3 字号：页签真实不裁切/等分 60dp/两端可点；轴标签 FittedBox 缩放不越界',
+      (tester) async {
     await tester.binding.setSurfaceSize(const Size(360, 800));
     addTearDown(() => tester.binding.setSurfaceSize(null));
     SharedPreferences.setMockInitialValues({});
@@ -663,14 +666,15 @@ void main() {
       Finder tabLabel(String label) =>
           find.descendant(of: switcher, matching: find.text(label));
       const labels = ['列表', '日', '周', '月', '年', '年度'];
-      for (final label in labels) {
-        expect(tabLabel(label), findsOneWidget);
-      }
       final tabCount = labels.length;
       final tabs = find.byType(Tab);
       expect(tabs, findsNWidgets(tabCount));
-      // Tab 的 RenderBox 是文字尺寸；用六个标签中心等距 60dp 断言等分，
-      // 以及文字宽 <60dp 断言 1.3 字号不溢出页签格。
+      // 真实不裁切：RenderParagraph 实际宽必须 ≥ 自然固有宽；
+      // 修复前默认 labelPadding 16（可用 28dp），1.3 下 2 汉字自然宽 ~36.4dp，必失败。
+      expectTabLabelsNotClipped(tester, switcher, labels);
+      expect(tester.widget<TabBar>(switcher).labelPadding,
+          const EdgeInsets.symmetric(horizontal: 2),
+          reason: '页签文字可用宽 = 60 - 2×2 = 56dp');
       final centers = [
         for (var i = 0; i < tabCount; i++) tester.getCenter(tabs.at(i)).dx
       ];
@@ -679,20 +683,142 @@ void main() {
         expect(centers[i] - centers[i - 1], closeTo(60, 0.6),
             reason: '六页签等分 60dp/项');
       }
-      for (var i = 0; i < tabCount; i++) {
-        expect(tester.getSize(tabs.at(i)).width, lessThan(60),
-            reason: '1.3 字号标签宽仍小于页签格 60dp');
-      }
 
+      // 点击六等分槽的最右/最左格中心：labelPadding 不改变点击槽与等分。
+      final barRect = tester.getRect(switcher);
+      Offset tabCenter(int i) => Offset(
+          barRect.left + (i + 0.5) * barRect.width / tabCount, barRect.center.dy);
+      await tester.tapAt(tabCenter(5));
+      await settle(tester, 25);
+      expect(find.byType(TaskScheduleView), findsOneWidget);
+      expect(
+          tester
+              .widget<TaskScheduleView>(find.byType(TaskScheduleView))
+              .granularity,
+          0,
+          reason: '最右「年度」页签可点 → 年度视图');
+      expect(find.text('现在'), findsOneWidget);
+      await tester.tapAt(tabCenter(0));
+      await settle(tester, 15);
+      expect(find.byType(TaskListView), findsOneWidget,
+          reason: '最左「列表」页签可点');
+      expect(find.text('现在'), findsNothing);
+
+      // 周视图：25 个轴标签（00:00..24:00）均有 FittedBox(scaleDown)，
+      // 1.3 Ahem 自然宽 78dp → 实际缩到 38dp 内且文本仍完整 HH:mm。
       await tester.tap(tabLabel('周'));
       await settle(tester, 40);
       expect(find.byType(WeekView), findsOneWidget);
       for (final label in labels) {
         expect(tabLabel(label), findsOneWidget, reason: '切周后页签仍在');
       }
-      expect(tester.takeException(), isNull, reason: '1.3 字号下无溢出异常');
+      expect(tester.takeException(), isNull);
+      final weekRect = tester.getRect(find.byType(WeekView));
+      expect(weekRect.width, closeTo(360, 0.01));
+      expectAxisLabelsFitted(tester, mustScaleInAhem: true);
+      // 44dp 轴宽与 7 列等宽不变：表头周一/周日中心按 colW=(360-44)/7 排布。
+      expect(kWeekAxisWidth, 44);
+      final colW = (weekRect.width - kWeekAxisWidth) / 7;
+      expect(tester.getCenter(find.text('周一')).dx,
+          closeTo(weekRect.left + kWeekAxisWidth + colW / 2, 0.6));
+      expect(tester.getCenter(find.text('周日')).dx,
+          closeTo(weekRect.left + kWeekAxisWidth + colW * 6.5, 0.6));
     });
   });
+
+  testWidgets('360dp + 1.0 字号对照：页签同样不裁切/等分；轴标签有 FittedBox 且文本不越 38dp',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(360, 800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    SharedPreferences.setMockInitialValues({});
+    AppUiState.instance.setTasksViewMode(0);
+    await tester.pump(const Duration(milliseconds: 1));
+    await runWithDb(tester, const [], () async {
+      await tester.pumpWidget(const MaterialApp(home: TasksPage()));
+      await settle(tester);
+      expect(tester.takeException(), isNull);
+      final switcher = find.byWidgetPredicate(
+          (w) => w is TabBar && w.tabs.length == 6);
+      Finder tabLabel(String label) =>
+          find.descendant(of: switcher, matching: find.text(label));
+      const labels = ['列表', '日', '周', '月', '年', '年度'];
+      final tabs = find.byType(Tab);
+      expect(tabs, findsNWidgets(labels.length));
+      expect(tester.widget<TabBar>(switcher).labelPadding,
+          const EdgeInsets.symmetric(horizontal: 2));
+      expectTabLabelsNotClipped(tester, switcher, labels);
+      final centers = [
+        for (var i = 0; i < labels.length; i++)
+          tester.getCenter(tabs.at(i)).dx
+      ];
+      expect(centers.first, closeTo(30, 0.6));
+      for (var i = 1; i < labels.length; i++) {
+        expect(centers[i] - centers[i - 1], closeTo(60, 0.6),
+            reason: '1.0 下六页签仍等分 60dp/项');
+      }
+      await tester.tap(tabLabel('周'));
+      await settle(tester, 40);
+      expect(find.byType(WeekView), findsOneWidget);
+      expectAxisLabelsFitted(tester, mustScaleInAhem: false);
+      expect(tester.takeException(), isNull);
+    });
+  });
+}
+
+/// 页签真实不裁切断言：`TextOverflow.fade` 静默裁切时 RenderParagraph 实际宽会被
+/// 约束到 maxWidth（< 自然固有宽），无异常也不报 overflow；必须比较两者。
+void expectTabLabelsNotClipped(
+    WidgetTester tester, Finder switcher, List<String> labels) {
+  for (final label in labels) {
+    final finder = find.descendant(of: switcher, matching: find.text(label));
+    expect(finder, findsOneWidget, reason: '页签 $label 存在');
+    final p = tester.renderObject<RenderParagraph>(finder);
+    final natural = p.getMaxIntrinsicWidth(double.infinity);
+    expect(p.size.width, greaterThanOrEqualTo(natural - 0.01),
+        reason: '$label 被裁切：实际 ${p.size.width} < 自然 $natural');
+    expect(p.size.width, lessThanOrEqualTo(56.01),
+        reason: '$label 超出 labelPadding 2dp 后的 56dp 可用宽');
+  }
+}
+
+/// 轴标签断言：25 个标签（00:00..24:00）均包在 FittedBox(scaleDown, centerRight) 中，
+/// 外层 Align 在 38dp 文字宽内右对齐；1.3 Ahem 下必须真实缩小且文本完整。
+void expectAxisLabelsFitted(WidgetTester tester, {required bool mustScaleInAhem}) {
+  final weekRect = tester.getRect(find.byType(WeekView));
+  const axisTextWidth = kWeekAxisWidth - 6;
+  for (var h = 0; h <= 24; h++) {
+    final label = find.byKey(ValueKey('week-axis-$h'));
+    expect(label, findsOneWidget, reason: '轴标签 $h 存在');
+    final fbFinder =
+        find.descendant(of: label, matching: find.byType(FittedBox));
+    expect(fbFinder, findsOneWidget, reason: '轴标签 $h 需 FittedBox');
+    final fb = tester.widget<FittedBox>(fbFinder);
+    expect(fb.fit, BoxFit.scaleDown, reason: '轴标签 $h 用 scaleDown');
+    expect(fb.alignment, Alignment.centerRight);
+    final alignRect = tester.getRect(label);
+    expect(alignRect.left, greaterThanOrEqualTo(weekRect.left - 0.01));
+    expect(alignRect.right,
+        lessThanOrEqualTo(weekRect.left + axisTextWidth + 0.01),
+        reason: '轴标签 $h 外层越出 38dp 文字宽');
+    final textFinder = find.descendant(
+        of: label,
+        matching: find.text('${h.toString().padLeft(2, '0')}:00'));
+    expect(textFinder, findsOneWidget, reason: '轴标签 $h 文本必须完整 HH:mm');
+    final textRect = tester.getRect(textFinder);
+    expect(textRect.left, greaterThanOrEqualTo(weekRect.left - 0.01));
+    expect(textRect.right,
+        lessThanOrEqualTo(weekRect.left + axisTextWidth + 0.01),
+        reason: '轴标签 $h 文本越出 38dp');
+    if (mustScaleInAhem) {
+      final p = tester.renderObject<RenderParagraph>(textFinder);
+      final natural = p.getMaxIntrinsicWidth(double.infinity);
+      expect(natural, greaterThan(axisTextWidth),
+          reason: '1.3 Ahem 下 $h 自然宽应超 38dp（需要缩放）');
+      expect(textRect.width, lessThanOrEqualTo(axisTextWidth + 0.01));
+      expect(textRect.width, lessThan(natural - 0.01),
+          reason: '1.3 下 FittedBox 必须实际缩小 $h');
+    }
+  }
 }
 
 class _WeekHarness extends StatefulWidget {

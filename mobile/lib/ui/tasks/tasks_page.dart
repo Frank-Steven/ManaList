@@ -177,6 +177,7 @@ class TasksPageState extends State<TasksPage>
         ],
         bottom: TabBar(
           controller: _tab,
+          labelPadding: const EdgeInsets.symmetric(horizontal: 2),
           tabs: const [
             Tab(text: '列表'),
             Tab(text: '日'),
