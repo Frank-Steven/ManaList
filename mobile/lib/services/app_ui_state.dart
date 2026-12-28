@@ -3,6 +3,17 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+/// 旧版任务视图 mode（0..4：列表/日/月/年/年度）→ 新版 mode
+/// （0..5：列表/日/周/月/年/年度）：0→0、1→1、2→3、3→4、4→5。
+int legacyTasksViewModeToCurrent(int legacy) => switch (legacy) {
+      0 => 0,
+      1 => 1,
+      2 => 3,
+      3 => 4,
+      4 => 5,
+      _ => 0,
+    };
+
 /// 应用当前可见性（U19-C）：决定「自动触发时该不该弹面板」。
 ///
 /// 后台或不在消息页时弹 Modal 面板毫无意义（用户看不到，还会在切回来时突兀出现），
@@ -10,7 +21,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 ///
 /// 导航结构调整：底部导航为四主 Tab「库 / 任务 / 助理 / 设置」，设置从
 /// 助理页齿轮入口改回底部第 4 个 tab。库页分区顺序「消息 / 笔记 / 文件」，
-/// 默认消息分区；任务页视图顺序「列表 / 日 / 月 / 年 / 年度」，默认列表。
+/// 默认消息分区；任务页视图顺序「列表 / 日 / 周 / 月 / 年 / 年度」，默认列表。
 /// 位置记忆：库页分区与任务页视图持久化到 shared_preferences，启动时恢复；
 /// 主 Tab 位置不记忆（每次回库）。
 /// 「消息页可见」仍要求库页停在消息分区。
@@ -36,7 +47,12 @@ class AppUiState extends ChangeNotifier {
 
   /// 位置记忆的持久化键（shared_preferences）。
   static const String librarySectionPrefsKey = 'ui_library_section';
+
+  /// 旧版任务视图 mode 键（0..4；**保留不删**，仅在 v2 缺失时读取做一次性迁移）。
   static const String tasksViewModePrefsKey = 'ui_tasks_view_mode';
+
+  /// 新版任务视图 mode 键（0..5：列表/日/周/月/年/年度）；setter 只写此键。
+  static const String tasksViewModeV2PrefsKey = 'ui_tasks_view_mode_v2';
 
   int _tabIndex = 0;
   bool _inForeground = true;
@@ -44,7 +60,7 @@ class AppUiState extends ChangeNotifier {
   /// 库页当前分区（其他 tab 时保留上次值，作为下次入库页的初始分区）。
   int _librarySection = librarySectionMessages;
 
-  /// 任务页当前视图：0=列表 1=日 2=月 3=年 4=年度。
+  /// 任务页当前视图（v2 语义）：0=列表 1=日 2=周 3=月 4=年 5=年度。
   int _tasksViewMode = 0;
 
   /// F14：跨页定位请求（消息详情「关联待办」→ 任务页定位到该任务）。
@@ -76,9 +92,24 @@ class AppUiState extends ChangeNotifier {
         section <= librarySectionFiles) {
       _librarySection = section;
     }
-    final mode = prefs.getInt(tasksViewModePrefsKey);
-    if (mode != null && mode >= 0 && mode <= 4) {
-      _tasksViewMode = mode;
+    // 视图记忆 v2：先读新键（0..5 合法即用，非法回默认列表、不再回落旧键）；
+    // 新键缺失才读旧键（0..4）映射到新语义并写回 v2；旧键保留不删。
+    final v2 = prefs.getInt(tasksViewModeV2PrefsKey);
+    if (v2 != null) {
+      _tasksViewMode = (v2 >= 0 && v2 <= 5) ? v2 : 0;
+    } else {
+      final legacy = prefs.getInt(tasksViewModePrefsKey);
+      if (legacy != null && legacy >= 0 && legacy <= 4) {
+        final migrated = legacyTasksViewModeToCurrent(legacy);
+        _tasksViewMode = migrated;
+        try {
+          await prefs.setInt(tasksViewModeV2PrefsKey, migrated);
+        } catch (e) {
+          debugPrint('视图记忆迁移写入失败: $e');
+        }
+      } else {
+        _tasksViewMode = 0;
+      }
     }
   }
 
@@ -97,10 +128,12 @@ class AppUiState extends ChangeNotifier {
   }
 
   /// 任务页视图切换（TasksPage 的 TabBar 同步 + 位置记忆）。
+  /// 只接受 0..5（列表/日/周/月/年/年度），只写 v2 键；旧键保持原样不删。
   void setTasksViewMode(int mode) {
+    if (mode < 0 || mode > 5) return;
     if (_tasksViewMode == mode) return;
     _tasksViewMode = mode;
-    _persist(tasksViewModePrefsKey, mode);
+    _persist(tasksViewModeV2PrefsKey, mode);
     notifyListeners();
   }
 

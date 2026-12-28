@@ -8,7 +8,7 @@ import 'task_list_view.dart';
 import 'task_schedule_view.dart';
 
 /// 任务页（design-v3 §4，v3 阶段 4）：合并原「待办」与「日程」两页，
-/// 顶部视图切换「列表 / 日 / 月 / 年 / 年度」，数据同源 tasks 表，各视图按
+/// 顶部视图切换「列表 / 日 / 周 / 月 / 年 / 年度」，数据同源 tasks 表，各视图按
 /// 时间尺度（deriveTaskScale / scalesForView）过滤。
 ///
 /// ui-structure §3/§6.2 收编后：整屏唯一 AppBar 由本页持有（标题「任务」），
@@ -18,7 +18,7 @@ import 'task_schedule_view.dart';
 /// [AppUiState.tasksViewMode] 持久化（首次默认「列表」），启动时恢复。
 ///
 /// - 列表 = 原待办页（[TaskListView]：尺度页签 + 多选 + 内嵌详情）；
-/// - 日/月/年/年度 = 原日程页对应粒度（[TaskScheduleView]，粒度由本页下发，
+/// - 日/周/月/年/年度 = 原日程页对应粒度（[TaskScheduleView]，粒度由本页下发，
 ///   年度档 = granularity 0 的 YearlyView；视图内下钻（点月份/日期/年份）
 ///   经 onSwitchGranularity 回本页换 mode）。
 /// - 甘特视图懒构建：首次切到才创建（与壳层 _builtTabs 同一策略）。
@@ -31,13 +31,13 @@ class TasksPage extends StatefulWidget {
 
 class TasksPageState extends State<TasksPage>
     with SingleTickerProviderStateMixin {
-  /// 0=列表 1=日 2=月 3=年 4=年度
+  /// 0=列表 1=日 2=周 3=月 4=年 5=年度
   int _mode = 0;
 
   late final TabController _tab;
 
-  static const _granularityForMode = {1: 3, 2: 2, 3: 1, 4: 0};
-  static const _modeForGranularity = {3: 1, 2: 2, 1: 3, 0: 4};
+  static const _granularityForMode = {1: 3, 2: 4, 3: 2, 4: 1, 5: 0};
+  static const _modeForGranularity = {3: 1, 4: 2, 2: 3, 1: 4, 0: 5};
 
   final _listKey = GlobalKey<TaskListViewState>();
   final _scheduleKey = GlobalKey<TaskScheduleViewState>();
@@ -60,7 +60,7 @@ class TasksPageState extends State<TasksPage>
     super.initState();
     _mode = AppUiState.instance.tasksViewMode;
     _scheduleBuilt = _mode != 0;
-    _tab = TabController(length: 5, vsync: this, initialIndex: _mode);
+    _tab = TabController(length: 6, vsync: this, initialIndex: _mode);
     _tab.addListener(_onTabChanged);
     // F14：消息详情「关联待办」点击要定位到具体任务。请求经 AppUiState 传进来，
     // 消费动作放在本页（任务页是任务列表的宿主）。
@@ -180,6 +180,7 @@ class TasksPageState extends State<TasksPage>
           tabs: const [
             Tab(text: '列表'),
             Tab(text: '日'),
+            Tab(text: '周'),
             Tab(text: '月'),
             Tab(text: '年'),
             Tab(text: '年度'),

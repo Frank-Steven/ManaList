@@ -12,16 +12,18 @@ import 'task_tile.dart';
 import 'views/day_view.dart';
 import 'views/month_view.dart';
 import 'views/schedule_shared.dart';
+import 'views/week_view.dart';
 import 'views/year_view.dart';
 import 'views/yearly_view.dart';
 import '../shared/skeleton_list.dart';
 
 /// 任务页·甘特视图宿主（原日程页 SchedulePage，v3 阶段 4 改造；设计 §2，v2.3/v2.4 修订）：
-/// 年度/年/月/日四级视图均无限滚动。
+/// 年度/年/月/日四级视图均无限滚动；周视图（granularity=4）为 7×24 固定周窗口
+/// （周切换由期导航箭头驱动，纵向滚动）。
 ///
 /// v3 阶段 4 变更：
 /// - 粒度不再由本组件内的段选器控制，改由 [granularity] 构造参数下发
-///   （任务页顶部「列表/日/月/年/年度」切换）；
+///   （任务页顶部「列表/日/周/月/年/年度」切换）；
 /// - 详情面板跳依赖/被依赖任务需要跨粒度时经 [onSwitchGranularity] 回调请求
 ///   宿主（任务页）切换视图模式。
 ///
@@ -35,12 +37,14 @@ import '../shared/skeleton_list.dart';
 /// - 各视图 onVisibleWindowChanged 上报**精确可视范围**（加载提前量在
 ///   [_ensureRange] 内统一加），底部任务面板 = 可视范围 ∩ scalesForView
 ///   放行集合的全部任务；
-/// - 标题：年 = 「2026」、月 = 「2026-10」、日 = 「2026-10-14 周三」。
+/// - 标题：年 = 「2026」、月 = 「2026-10」、日 = 「2026-10-14 周三」、周 = 周日期范围。
 ///
 /// 尺度过滤表（§2）：年视图 = quarterly/monthly/weekly；
 /// 月视图 = weekly/daily；日视图 = timed；不定时不进甘特视图。
+/// 周视图（granularity 4）= 周内实际重叠的 timed/跨日片段（排除 archived/不定时，
+/// 不经 scalesForView 白名单）。
 class TaskScheduleView extends StatefulWidget {
-  /// 0=年度 1=年 2=月 3=日（由任务页视图切换器下发）。
+  /// 0=年度 1=年 2=月 3=日 4=周（由任务页视图切换器下发）。
   final int granularity;
 
   /// 详情面板跳转需要切到别的粒度时回调（宿主负责换 mode 并重建本组件）。
@@ -101,11 +105,14 @@ class TaskScheduleViewState extends State<TaskScheduleView>
   List<Task>? _ganttCache;
   int _ganttCacheRevision = -1;
   int _ganttCacheGranularity = -1;
+  /// 周视图缓存所属窗口起点毫秒（其它粒度恒 0）；切周后缓存必须重算。
+  int _ganttCacheScope = 0;
 
   final _yearlyKey = GlobalKey<YearlyViewState>();
   final _yearKey = GlobalKey<YearViewState>();
   final _monthKey = GlobalKey<MonthViewState>();
   final _dayKey = GlobalKey<DayViewState>();
+  final _weekKey = GlobalKey<WeekViewState>();
 
   // ---- 甘特 / 底部任务列表分栏：展开/收起双模态（2026-11-01 改为跟随拖拽）----
   //
@@ -128,11 +135,12 @@ class TaskScheduleViewState extends State<TaskScheduleView>
   /// 分栏容器 key：拖拽时把手指全局坐标换算成面板高度（标题栏中心跟手）。
   final _splitKey = GlobalKey();
 
-  /// 各粒度下底部任务列表是否展开（缺省 = 展开）。
+  /// 各粒度下底部任务列表是否展开（缺省 = 展开；周视图缺省 = 收起 40dp）。
   final Map<int, bool> _barExpandedByGranularity = {};
 
   bool get _barExpanded =>
-      _barExpandedByGranularity[widget.granularity] ?? true;
+      _barExpandedByGranularity[widget.granularity] ??
+      (widget.granularity != 4);
 
   set _barExpanded(bool v) =>
       _barExpandedByGranularity[widget.granularity] = v;
@@ -444,18 +452,39 @@ class TaskScheduleViewState extends State<TaskScheduleView>
   /// [_onWindowChanged] 每次 setState 都重来一遍，且下发给子视图的列表
   /// 每帧都是新实例（子视图还得逐项比内容）。命中时直接返回同一个 List。
   List<Task> get _ganttTasks {
+    final scope = widget.granularity == 4 ? _weekWindowMs().$1 : 0;
     final cached = _ganttCache;
     if (cached != null &&
         _ganttCacheRevision == _cacheRevision &&
-        _ganttCacheGranularity == widget.granularity) {
+        _ganttCacheGranularity == widget.granularity &&
+        _ganttCacheScope == scope) {
       return cached;
     }
     // 未命中：现算并回填（禁止返回默认空列表）
-    final tasks = _filterByScales(_ganttScaleView);
+    final List<Task> tasks;
+    if (widget.granularity == 4) {
+      // 周视图：周内实际重叠的全部 timed/跨日片段（active/done，排除 archived）。
+      final (ws, we) = _weekWindowMs();
+      tasks = weekGridTasks(_cache.values, ws, we);
+    } else {
+      tasks = _filterByScales(_ganttScaleView);
+    }
     _ganttCache = tasks;
     _ganttCacheRevision = _cacheRevision;
     _ganttCacheGranularity = widget.granularity;
+    _ganttCacheScope = scope;
     return tasks;
+  }
+
+  /// 周视图当前窗口 [ws, we)：以视图上报的 _visStartMs 所在周的周一 00:00 为准，
+  /// 尚未上报时由 _anchor 推算。
+  (int, int) _weekWindowMs() {
+    final vs = _visStartMs;
+    final ws = vs != null
+        ? weekStartFor(DateTime.fromMillisecondsSinceEpoch(vs))
+        : weekStartFor(_anchor);
+    final we = weekEndFor(ws);
+    return (ws.millisecondsSinceEpoch, we.millisecondsSinceEpoch);
   }
 
   /// 当前粒度对应的尺度放行集合名（与 [_filterByScales] 入参同一套映射）。
@@ -483,6 +512,10 @@ class TaskScheduleViewState extends State<TaskScheduleView>
   /// 随后、已归档垫底（TaskTile 渲染为划线 + 「已归档」chip），
   /// 各组内按开始时间排序。
   List<Task> get _bottomTasks {
+    if (widget.granularity == 4) {
+      final (ws, we) = _weekWindowMs();
+      return weekListTasks(_cache.values, ws, we);
+    }
     final viewName =
         const ['yearly', 'year', 'month', 'day'][widget.granularity];
     final scales = scalesForView(viewName);
@@ -550,9 +583,10 @@ class TaskScheduleViewState extends State<TaskScheduleView>
     }
   }
 
-  Future<void> _createTask({int? seedStartAt, String? seedKind}) async {
+  Future<void> _createTask(
+      {int? seedStartAt, int? seedEndAt, String? seedKind}) async {
     final result = await showTaskEditor(context,
-        seedStartAt: seedStartAt, seedKind: seedKind);
+        seedStartAt: seedStartAt, seedEndAt: seedEndAt, seedKind: seedKind);
     final task = result?.task;
     if (result == null || result.deleted || task == null || !mounted) return;
     final db = AppDatabase.instance;
@@ -647,7 +681,13 @@ class TaskScheduleViewState extends State<TaskScheduleView>
         _detailMode = false;
       }
     });
-    if (t == null) return;
+    if (t == null) {
+      // 周视图：取消选中回默认 B（收起 40dp）；其它粒度保持原状。
+      if (widget.granularity == 4) _snapBarTo(false);
+      return;
+    }
+    // 周视图：选中任务自动展开面板 A（45%）；其它粒度保持原行为。
+    if (widget.granularity == 4 && !_barExpanded) _snapBarTo(true);
     // 选中的任务应当就在底部列表（同一可视范围 ∩ 尺度集合）；
     // 边界情况（拖拽出可视范围等）给短暂提示
     if (!_bottomTasks.any((e) => e.id == t.id)) {
@@ -659,16 +699,36 @@ class TaskScheduleViewState extends State<TaskScheduleView>
       return;
     }
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      final ctx = _bottomRowKeys[t.id]?.currentContext;
-      if (ctx != null) {
-        Scrollable.ensureVisible(
-          ctx,
-          duration: const Duration(milliseconds: 300),
-          curve: Curves.easeOut,
-          alignment: 0.5,
-        );
-      }
+      if (!mounted) return;
+      _ensureBottomRowVisible(t.id);
+      if (widget.granularity == 4) _ensureWeekRowAfterPanelExpansion(t.id);
     });
+  }
+
+  void _ensureBottomRowVisible(String id) {
+    final ctx = _bottomRowKeys[id]?.currentContext;
+    if (ctx == null) return;
+    Scrollable.ensureVisible(
+      ctx,
+      duration: const Duration(milliseconds: 300),
+      curve: Curves.easeOut,
+      alignment: 0.5,
+    );
+  }
+
+  /// 周视图选中后面板从 40dp 动画展开到 45%，行高变化后补一次 ensureVisible
+  /// （不用 Timer：监听控制器动画结束）。
+  void _ensureWeekRowAfterPanelExpansion(String id) {
+    if (!_barCtrl.isAnimating) return;
+    late AnimationStatusListener listener;
+    listener = (status) {
+      if (_barCtrl.isAnimating) return;
+      _barCtrl.removeStatusListener(listener);
+      if (mounted && _detailMode == false && _selectedTask?.id == id) {
+        _ensureBottomRowVisible(id);
+      }
+    };
+    _barCtrl.addStatusListener(listener);
   }
 
   /// 可视窗口变化：记录精确可视范围（底部面板/标题用）+ 增量加载。
@@ -678,6 +738,18 @@ class TaskScheduleViewState extends State<TaskScheduleView>
     setState(() {
       _visStartMs = startMs;
       _visEndMs = endMs;
+      if (widget.granularity == 4) {
+        // 切周后原选中任务不在新周：取消选中/退出详情（面板高度状态不动）。
+        final sel = _selectedTask;
+        if (sel != null) {
+          final stillThere = weekListTasks(_cache.values, startMs, endMs)
+              .any((t) => t.id == sel.id);
+          if (!stillThere) {
+            _selectedTask = null;
+            _detailMode = false;
+          }
+        }
+      }
     });
     _ensureRange(startMs, endMs);
   }
@@ -716,6 +788,10 @@ class TaskScheduleViewState extends State<TaskScheduleView>
       case 2: // 月视图
         s = DateTime(a.year, a.month);
         e = DateTime(a.year, a.month + 1);
+      case 4: // 周视图：整周 [周一 00:00, 下周一 00:00)
+        final ws = weekStartFor(a);
+        s = ws;
+        e = weekEndFor(ws);
       default: // 日视图
         s = DateTime(a.year, a.month, a.day);
         e = DateTime(a.year, a.month, a.day + 1);
@@ -727,6 +803,22 @@ class TaskScheduleViewState extends State<TaskScheduleView>
   /// 标题栏箭头平移：年度 ±20 年、年 ±1 年、月 ±1 月、日 ±1 天。
   /// 按钮触发的定位平滑滚动（2026-11-01：原先硬跳，图形位置突变）。
   void _shiftPeriod(int delta) {
+    if (widget.granularity == 4) {
+      final base = _visStartMs != null
+          ? DateTime.fromMillisecondsSinceEpoch(_visStartMs!)
+          : _anchor;
+      final ws = weekStartFor(base);
+      final target = DateTime(ws.year, ws.month, ws.day + 7 * delta);
+      final week = _weekKey.currentState;
+      if (week != null) {
+        // WeekView 自管显示周并保留纵向滚动偏移，立即回传整周窗口/周中心；
+        // 选中清理在 _onWindowChanged 中统一处理。
+        week.scrollTo(target, animated: true, keepScroll: true);
+      } else {
+        setState(() => _anchor = target);
+      }
+      return;
+    }
     final target = switch (widget.granularity) {
       0 => DateTime(_anchor.year + delta * 20, _anchor.month),
       1 => DateTime(_anchor.year + delta, _anchor.month),
@@ -752,6 +844,9 @@ class TaskScheduleViewState extends State<TaskScheduleView>
         _monthKey.currentState?.scrollTo(target, animated: animated);
       case 3:
         _dayKey.currentState?.scrollTo(target, animated: animated);
+      case 4:
+        _weekKey.currentState
+            ?.scrollTo(target, animated: animated, keepScroll: true);
     }
   }
 
@@ -759,6 +854,17 @@ class TaskScheduleViewState extends State<TaskScheduleView>
   void goNow() => _goNow();
 
   void _goNow() {
+    if (widget.granularity == 4) {
+      // 周视图「现在」：回当前自然周、默认面板 B、清选中/详情、脉冲定位。
+      setState(() {
+        _selectedTask = null;
+        _detailMode = false;
+        _anchor = weekStartFor(DateTime.now());
+      });
+      _snapBarTo(false);
+      _weekKey.currentState?.scrollToNow(animated: true);
+      return;
+    }
     switch (widget.granularity) {
       case 0:
         _yearlyKey.currentState?.scrollToNow(animated: true);
@@ -791,9 +897,32 @@ class TaskScheduleViewState extends State<TaskScheduleView>
         final mo = _anchor.month.toString().padLeft(2, '0');
         final d = _anchor.day.toString().padLeft(2, '0');
         return '${_anchor.year}-$mo-$d ${weekdays[_anchor.weekday - 1]}';
+      case 4:
+        final ws = _visStartMs != null
+            ? weekStartFor(DateTime.fromMillisecondsSinceEpoch(_visStartMs!))
+            : weekStartFor(_anchor);
+        return formatWeekRange(ws);
       default:
         return '${_anchor.year}';
     }
+  }
+
+  /// 周视图：再次点已选块直接进详情（面板保持/展开 A）。
+  void _onTaskDetailRequested(Task t) {
+    setState(() {
+      _selectedTask = t;
+      _detailMode = true;
+    });
+    if (widget.granularity == 4 && !_barExpanded) _snapBarTo(true);
+  }
+
+  /// 周视图：长按空白 → 新建 range 任务，预填 seedStartAt 与 +1h 结束时刻。
+  void _onWeekBlankLongPress(int seedStartAtMs) {
+    _createTask(
+      seedStartAt: seedStartAtMs,
+      seedEndAt: seedStartAtMs + kWeekBlankSeedDurationMs,
+      seedKind: TaskKind.range,
+    );
   }
 
   Widget _ganttView() {
@@ -849,6 +978,17 @@ class TaskScheduleViewState extends State<TaskScheduleView>
             seedStartAt: ms,
             seedKind: TaskKind.point,
           ),
+          onVisibleWindowChanged: _onWindowChanged,
+          onCenterChanged: (c) => setState(() => _anchor = c),
+        );
+      case 4:
+        return WeekView(
+          key: _weekKey,
+          tasks: tasks,
+          selectedTaskId: _selectedTask?.id,
+          onTaskSelected: _onTaskSelected,
+          onTaskDetailRequested: _onTaskDetailRequested,
+          onBlankLongPress: _onWeekBlankLongPress,
           onVisibleWindowChanged: _onWindowChanged,
           onCenterChanged: (c) => setState(() => _anchor = c),
         );
@@ -1005,6 +1145,9 @@ class TaskScheduleViewState extends State<TaskScheduleView>
       case 1:
         final e = DateTime.fromMillisecondsSinceEpoch(ve - 1);
         return '${s.year}年${s.month}月 – ${e.year}年${e.month}月';
+      case 4: // 周：周一起始的整周范围（右端减 1ms 落到周日）
+        final e = DateTime.fromMillisecondsSinceEpoch(ve - 1);
+        return '${s.month}月${s.day}日 – ${e.month}月${e.day}日';
       default:
         final e = DateTime.fromMillisecondsSinceEpoch(ve - 1);
         return '${s.year} – ${e.year}';
@@ -1018,6 +1161,8 @@ class TaskScheduleViewState extends State<TaskScheduleView>
     final draggable = vp.isFinite && vp > 0;
     final cs = Theme.of(context).colorScheme;
     final range = _panelRangeLabel;
+    // 周视图收起态（B）标题行只留「任务」+数量，隐藏右侧周范围文字。
+    final hideWeekRange = widget.granularity == 4 && !_barExpanded;
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       // 两态都响应点击：收起态展开、展开态收起（吸附动画与拖拽松手同路径）
@@ -1050,7 +1195,7 @@ class TaskScheduleViewState extends State<TaskScheduleView>
                   style: Theme.of(context).textTheme.bodySmall?.copyWith(
                       color: cs.onSurfaceVariant)),
               const Spacer(),
-              if (range.isNotEmpty)
+              if (range.isNotEmpty && !hideWeekRange)
                 Text(
                   range,
                   maxLines: 1,
@@ -1084,6 +1229,78 @@ class TaskScheduleViewState extends State<TaskScheduleView>
     );
   }
 
+  /// 期标题：周视图用日期范围（当前周带「本周」徽标，超长自适应缩放）；
+  /// 其它粒度保持原纯文本样式/主题默认字色。
+  Widget _periodTitle(BuildContext context) {
+    if (widget.granularity != 4) return Text(_title);
+    final cs = Theme.of(context).colorScheme;
+    final ws = _visStartMs != null
+        ? weekStartFor(DateTime.fromMillisecondsSinceEpoch(_visStartMs!))
+        : weekStartFor(_anchor);
+    final current = isCurrentWeek(ws);
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Flexible(
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final textScaler = MediaQuery.textScalerOf(context);
+              TextStyle styleAt(double size) => TextStyle(
+                    fontSize: size,
+                    fontWeight: FontWeight.w600,
+                    color: current ? cs.onSurface : cs.onSurfaceVariant,
+                  );
+              bool tooWide(double size) {
+                final painter = TextPainter(
+                  text: TextSpan(text: _title, style: styleAt(size)),
+                  maxLines: 1,
+                  textDirection: Directionality.of(context),
+                  textScaler: textScaler,
+                )..layout();
+                final over = painter.width > constraints.maxWidth + 1;
+                painter.dispose();
+                return over;
+              }
+
+              // 原型 fitTitle：16px 起每次 -0.5，最低 11px；仍放不下交给
+              // TextOverflow.ellipsis（1.3 字号下同样不溢出）。
+              var fontSize = 16.0;
+              while (fontSize > 11 && tooWide(fontSize)) {
+                fontSize -= 0.5;
+              }
+              return Text(
+                _title,
+                maxLines: 1,
+                softWrap: false,
+                overflow: TextOverflow.ellipsis,
+                style: styleAt(fontSize),
+              );
+            },
+          ),
+        ),
+        if (current) ...[
+          const SizedBox(width: 6),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+            decoration: BoxDecoration(
+              color: cs.primaryContainer,
+              borderRadius: BorderRadius.circular(4),
+            ),
+            child: Text(
+              '本周',
+              style: TextStyle(
+                fontSize: 10,
+                fontWeight: FontWeight.w500,
+                height: 1.2,
+                color: cs.onPrimaryContainer,
+              ),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
   /// 期导航首行工具条（原 AppBar 标题 Row 降级而来）：上一期/标题/下一期。
   /// 底部任务列表的展开/收起改为面板自身拖拽手势（2026-11-01），
   /// 「现在」已上收任务页 AppBar actions（ui-structure §6.2）。
@@ -1097,7 +1314,7 @@ class TaskScheduleViewState extends State<TaskScheduleView>
           onPressed: () => _shiftPeriod(-1),
           icon: const Icon(Icons.chevron_left),
         ),
-        Expanded(child: Center(child: Text(_title))),
+        Expanded(child: Center(child: _periodTitle(context))),
         IconButton(
           tooltip: '下一期',
           visualDensity: VisualDensity.compact,

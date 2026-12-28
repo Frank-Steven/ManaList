@@ -6,11 +6,13 @@ import 'package:shared_preferences/shared_preferences.dart';
 /// 后台或不在消息页时不应弹 AI 面板（改发系统通知）。
 /// 导航结构调整：库页三分区顺序「消息 / 笔记 / 文件」、默认消息分区；
 /// 库分区与任务视图经 shared_preferences 记忆（ui_library_section /
-/// ui_tasks_view_mode），主 Tab 不记忆。
+/// ui_tasks_view_mode_v2），主 Tab 不记忆。
+/// 周视图（2026-12-28）：任务视图 mode 扩为 0..5（列表/日/周/月/年/年度），
+/// 旧 key `ui_tasks_view_mode`（0..4）保留，首次 restore 映射到新语义并写 v2。
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  setUp(() {
+  setUp(() async {
     // 单例跨用例共享，先复位，避免污染其它测试文件
     SharedPreferences.setMockInitialValues({});
     AppUiState.instance.setTab(0);
@@ -19,6 +21,8 @@ void main() {
     AppUiState.instance.setForeground(true);
     AppUiState.instance.clearTaskFocus();
     MessageBadges.instance.setPending(0);
+    // 冲掉上面 setter 触发的未 await 持久化写入（避免落到下一个用例的新 mock 值里）
+    await Future<void>.delayed(Duration.zero);
   });
 
   test('只有「前台 + 库页的消息分区」才算消息页可见', () {
@@ -66,35 +70,127 @@ void main() {
     expect(AppUiState.settingsTabIndex, 3);
   });
 
-  test('位置记忆：库分区与任务视图写入 prefs，restore 启动时恢复', () async {
+  test('位置记忆：v2 key 优先读取；setter 只写 v2（旧 key 保留不删）', () async {
     final s = AppUiState.instance;
     SharedPreferences.setMockInitialValues({
       AppUiState.librarySectionPrefsKey: AppUiState.librarySectionFiles,
-      AppUiState.tasksViewModePrefsKey: 4,
+      AppUiState.tasksViewModePrefsKey: 1,
+      AppUiState.tasksViewModeV2PrefsKey: 4,
     });
     await s.restore();
     expect(s.librarySection, AppUiState.librarySectionFiles);
-    expect(s.tasksViewMode, 4);
+    expect(s.tasksViewMode, 4, reason: 'v2 存在时优先：4=年，旧 1 不得覆盖');
     expect(s.tabIndex, AppUiState.libraryTabIndex, reason: '主 Tab 不记忆，回库');
 
-    // setter 持久化：切分区/视图后 prefs 同步更新
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getInt(AppUiState.tasksViewModeV2PrefsKey), 4);
+    expect(prefs.getInt(AppUiState.tasksViewModePrefsKey), 1,
+        reason: '旧 key 保留不删');
+
+    // setter 持久化：切分区/视图后 prefs 同步更新，且只写 v2
     s.setLibrarySection(AppUiState.librarySectionNotes);
     s.setTasksViewMode(2);
-    final prefs = await SharedPreferences.getInstance();
+    await Future<void>.delayed(Duration.zero);
     expect(prefs.getInt(AppUiState.librarySectionPrefsKey),
         AppUiState.librarySectionNotes);
-    expect(prefs.getInt(AppUiState.tasksViewModePrefsKey), 2);
+    expect(prefs.getInt(AppUiState.tasksViewModeV2PrefsKey), 2,
+        reason: '新值 2=周');
+    expect(prefs.getInt(AppUiState.tasksViewModePrefsKey), 1,
+        reason: 'setter 不改旧 key');
+  });
 
-    // 越界值不恢复（防御旧版本/手改数据）
+  test('旧 mode 0..4 迁移：0→0 1→1 2→月(3) 3→年(4) 4→年度(5)，写 v2 且旧 key 保留', () async {
+    final s = AppUiState.instance;
+    const expected = {0: 0, 1: 1, 2: 3, 3: 4, 4: 5};
+    for (final entry in expected.entries) {
+      SharedPreferences.setMockInitialValues({
+        AppUiState.tasksViewModePrefsKey: entry.key,
+      });
+      await s.restore();
+      expect(s.tasksViewMode, entry.value,
+          reason: '旧 ${entry.key} → 新 ${entry.value}');
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getInt(AppUiState.tasksViewModeV2PrefsKey), entry.value,
+          reason: '首次迁移写入 v2');
+      expect(prefs.getInt(AppUiState.tasksViewModePrefsKey), entry.key,
+          reason: '旧 key 保留不删');
+    }
+  });
+
+  test('迁移只做一次：旧 2 → 月(3)，再次 restore 读 v2=3 不二次映射为年(4)', () async {
+    final s = AppUiState.instance;
     SharedPreferences.setMockInitialValues({
-      AppUiState.librarySectionPrefsKey: 9,
-      AppUiState.tasksViewModePrefsKey: -1,
+      AppUiState.tasksViewModePrefsKey: 2,
     });
-    s.setLibrarySection(AppUiState.librarySectionMessages);
-    s.setTasksViewMode(0);
     await s.restore();
-    expect(s.librarySection, AppUiState.librarySectionMessages);
+    expect(s.tasksViewMode, 3);
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getInt(AppUiState.tasksViewModeV2PrefsKey), 3);
+    expect(prefs.getInt(AppUiState.tasksViewModePrefsKey), 2);
+    await s.restore();
+    expect(s.tasksViewMode, 3,
+        reason: '二次 restore 读 v2=3（月），不得再把 3 当年映射成 4');
+    expect(prefs.getInt(AppUiState.tasksViewModeV2PrefsKey), 3);
+    expect(prefs.getInt(AppUiState.tasksViewModePrefsKey), 2);
+  });
+
+  test('v2 语义：2=周 3=月 4=年 5=年度，原样恢复；setter 写 v2 0..5', () async {
+    final s = AppUiState.instance;
+    for (final v in [0, 1, 2, 3, 4, 5]) {
+      SharedPreferences.setMockInitialValues({
+        AppUiState.tasksViewModeV2PrefsKey: v,
+      });
+      await s.restore();
+      expect(s.tasksViewMode, v, reason: 'v2=$v 原样恢复，不得再经旧映射');
+    }
+    SharedPreferences.setMockInitialValues({});
+    await s.restore();
+    for (final v in [2, 3, 4, 5, 0]) {
+      s.setTasksViewMode(v);
+      await Future<void>.delayed(Duration.zero);
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getInt(AppUiState.tasksViewModeV2PrefsKey), v);
+      expect(prefs.getInt(AppUiState.tasksViewModePrefsKey), isNull,
+          reason: 'setter 只写 v2，不创建旧 key');
+    }
+  });
+
+  test('非法值默认 0（列表）：v2 越界不回落旧 key；旧 key 越界；setter 越界忽略', () async {
+    final s = AppUiState.instance;
+    for (final bad in [-1, 6, 99]) {
+      SharedPreferences.setMockInitialValues({
+        AppUiState.librarySectionPrefsKey: 9,
+        AppUiState.tasksViewModeV2PrefsKey: bad,
+        AppUiState.tasksViewModePrefsKey: 4,
+      });
+      await s.restore();
+      expect(s.librarySection, AppUiState.librarySectionMessages);
+      expect(s.tasksViewMode, 0,
+          reason: 'v2=$bad 非法 → 默认 0，不回落旧 4 迁移');
+    }
+    for (final bad in [-1, 5, 99]) {
+      SharedPreferences.setMockInitialValues({
+        AppUiState.tasksViewModePrefsKey: bad,
+      });
+      await s.restore();
+      expect(s.tasksViewMode, 0, reason: '旧 $bad 非法 → 默认 0');
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getInt(AppUiState.tasksViewModeV2PrefsKey), isNull,
+          reason: '非法旧值不写 v2');
+    }
+    SharedPreferences.setMockInitialValues({});
+    await s.restore();
+    expect(s.tasksViewMode, 0, reason: '无键默认列表');
+    s.setTasksViewMode(6);
+    expect(s.tasksViewMode, 0, reason: 'setter 越界忽略');
+    s.setTasksViewMode(-1);
     expect(s.tasksViewMode, 0);
+  });
+
+  test('legacyTasksViewModeToCurrent 映射表', () {
+    expect(
+        [for (final v in [0, 1, 2, 3, 4, 5, -1, 99]) legacyTasksViewModeToCurrent(v)],
+        [0, 1, 3, 4, 5, 0, 0, 0]);
   });
 
   test('F14 定位请求：投递唤醒任务页，且只能被取走一次', () {
@@ -133,7 +229,7 @@ void main() {
     s.requestTaskFocus('t3');
 
     expect(s.pendingTaskFocusId, 't3');
-    expect(s.tasksViewMode, 2, reason: '投递定位请求不改任务页视图记忆');
+    expect(s.tasksViewMode, 2, reason: '投递定位请求不改任务页视图记忆（2=周）');
 
     s.setTab(AppUiState.tasksTabIndex);
     expect(s.tabIndex, AppUiState.tasksTabIndex);
