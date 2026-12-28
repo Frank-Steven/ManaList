@@ -17,6 +17,7 @@ library;
 import 'dart:convert';
 
 import 'package:characters/characters.dart';
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 
 import '../../../models/message.dart';
@@ -215,14 +216,14 @@ Map<String, TriageEvalResult> parseTriageEvalOutput(
   final start = content.indexOf('[');
   final end = content.lastIndexOf(']');
   if (start == -1 || end <= start) {
-    throw AiException(
+    throw TriageParseException(
         '模型未返回 JSON 数组：${content.substring(0, content.length > 200 ? 200 : content.length)}');
   }
   List<dynamic> arr;
   try {
     arr = jsonDecode(content.substring(start, end + 1)) as List<dynamic>;
   } catch (e) {
-    throw AiException('模型输出 JSON 解析失败：$e');
+    throw TriageParseException('模型输出 JSON 解析失败：$e');
   }
   final known = {for (final m in batch) m.id};
   final results = <String, TriageEvalResult>{};
@@ -244,6 +245,46 @@ Map<String, TriageEvalResult> parseTriageEvalOutput(
 String _normalizePriority(dynamic v) {
   const valid = ['red', 'yellow', 'green', 'junk'];
   return valid.contains(v) ? v as String : 'green';
+}
+
+/// 模型评估输出无法解析（无 JSON 数组/坏 JSON）的专用异常。
+///
+/// 继承 [AiException] 兼容既有调用方/tests；triage 失败分类用类型判断，
+/// 不再靠 message 前缀猜（Q05 G6）。
+class TriageParseException extends AiException {
+  TriageParseException(super.message);
+}
+
+/// Q05：inbox.triage 子提案的稳定内容键。
+///
+/// - priority：`${callId}_m<base64url(messageId)>_priority`，同 call 同消息唯一；
+/// - task.create：对**将落库的 payload**（过滤 null、按 key 字典序）jsonEncode 后
+///   取 sha256 全 64 位 hex，`${callId}_m<base64url(messageId)>_t<sha256>`。
+///   同一草稿恒等；草稿输出顺序变化不换键；相同内容两份草稿天然同键去重。
+/// 不使用草稿下标/全局序号/时间戳/随机数。
+String triageProposalId({
+  required String callId,
+  required String messageId,
+  required String tool,
+  required Map<String, dynamic> payload,
+}) {
+  final messageKey = base64Url.encode(utf8.encode(messageId));
+  if (tool == ToolNames.messageSetPriority) {
+    return '${callId}_m${messageKey}_priority';
+  }
+  final entries = payload.entries
+      .where((e) =>
+          e.value != null &&
+          !(e.value is String &&
+              e.value.isEmpty &&
+              (e.key == 'description' ||
+                  e.key == 'startAt' ||
+                  e.key == 'endAt')))
+      .toList()
+    ..sort((a, b) => a.key.compareTo(b.key));
+  final canonical = jsonEncode(Map<String, dynamic>.fromEntries(entries));
+  final hash = sha256.convert(utf8.encode(canonical)).toString();
+  return '${callId}_m${messageKey}_t$hash';
 }
 
 // ---- 提示词（迁移自 ai_client._buildBatchSystemPrompt 等，原批量评估提示词） ----
@@ -386,17 +427,22 @@ class InboxTriage {
   /// message 引用）。非空时 triage 的范围**就是**这个集合 —— 不受 `scope.status`
   /// 过滤（选中的已处理消息也应处理），也不受 `scope.limit` 截断（否则选中项
   /// 会被静默丢掉）。为空/未传则保持原行为：按 scope 查全库 pending。
+  /// [isCancelled]（Q06）：取消后不再开新批、丢弃当前批结果、不写结论。
   Future<String> run({
     required String conversationId,
     required String batchId,
     required String idPrefix,
     required Map<String, dynamic> args,
     List<String>? selectedMessageIds,
+    bool Function()? isCancelled,
   }) async {
     final db = AppDatabase.instance;
     final retryOf = args['retryOf'] as String?;
     final callId = retryOf ?? idPrefix;
-    final selected = selectedMessageIds?.toSet() ?? const <String>{};
+    // Q05：显式 retryOf 走原调用自己的目标集合，不能被本回合附件选中二次过滤。
+    final selected = retryOf != null
+        ? const <String>{}
+        : (selectedMessageIds?.toSet() ?? const <String>{});
     var targets = await db.getTriageTargets(conversationId, callId);
     if (targets.isEmpty) {
       if (retryOf != null) return '本对话中没有可重试的分拣批次。';
@@ -424,25 +470,109 @@ class InboxTriage {
             (selected.isEmpty || selected.contains(target.messageId)))
           target.messageId,
     ];
-    final byId = {
-      for (final message in await db.getMessagesByIds(missing)) message.id: message,
-    };
     final modelConfigId =
         (await db.getConversationById(conversationId))?.modelConfigId;
+    return _executeTargets(
+      conversationId: conversationId,
+      callId: callId,
+      targets: targets,
+      pendingIds: missing,
+      modelConfigId: modelConfigId,
+      isCancelled: isCancelled,
+    );
+  }
+
+  /// Q06 阶段 B：崩溃/取消后按「原发调用」确定性续跑未结论目标。
+  ///
+  /// 读 `batch_id == assistantMessageId AND complete=0 AND failure IS NULL`，
+  /// 按 callId（`<assistantMessageId>_b<blockIndex>`）分组；每组复用
+  /// [_executeTargets]（与 run 同一核心）。已记 failure 的目标不自动重试。
+  /// 返回每组 `(blockIndex, summary)`，供 assistant_service 回注工具消息并推进
+  /// nextBlockIndex；无匹配返回空列表。
+  Future<List<({int blockIndex, String summary})>> resumeInterruptedForBatch({
+    required String conversationId,
+    required String assistantMessageId,
+    bool Function()? isCancelled,
+  }) async {
+    final db = AppDatabase.instance;
+    final candidates =
+        await db.getUninterruptedTriageTargetsForBatch(assistantMessageId);
+    if (candidates.isEmpty) return const [];
+    final prefix = '${assistantMessageId}_b';
+    final grouped = <String, List<String>>{};
+    for (final target in candidates) {
+      if (!target.callId.startsWith(prefix)) continue;
+      final blockIndex = int.tryParse(target.callId.substring(prefix.length));
+      if (blockIndex == null || blockIndex < 0) continue;
+      (grouped[target.callId] ??= []).add(target.messageId);
+    }
+    if (grouped.isEmpty) return const [];
+    final blocks = <({String callId, int blockIndex})>[
+      for (final callId in grouped.keys)
+        (callId: callId, blockIndex: int.parse(callId.substring(prefix.length))),
+    ]..sort((a, b) => a.blockIndex.compareTo(b.blockIndex));
+    final modelConfigId =
+        (await db.getConversationById(conversationId))?.modelConfigId;
+    final out = <({int blockIndex, String summary})>[];
+    for (final block in blocks) {
+      if (isCancelled?.call() ?? false) break;
+      final targets = await db.getTriageTargets(conversationId, block.callId);
+      if (targets.isEmpty) continue;
+      final pending = [
+        for (final target in targets)
+          if (!target.complete && target.failure == null) target.messageId,
+      ];
+      if (pending.isEmpty) continue;
+      final summary = await _executeTargets(
+        conversationId: conversationId,
+        callId: block.callId,
+        targets: targets,
+        pendingIds: pending,
+        modelConfigId: modelConfigId,
+        isCancelled: isCancelled,
+      );
+      out.add((blockIndex: block.blockIndex, summary: summary));
+    }
+    return out;
+  }
+
+  /// 目标执行核心（run 与 resumeInterruptedForBatch 共用，禁止第二套循环）：
+  /// 取消息 → junk 预过滤 → 10 条/批子调用 → 逐条 complete/fail → 汇总。
+  ///
+  /// [pendingIds] 是本次要尝试的目标（run: 所有 !complete 且按选中范围过滤；
+  /// resume: 仅 complete=0 且 failure IS NULL）。`isCancelled` 为真时：本批
+  /// 结果丢弃，不再开新批，不写 complete/failure（保持未结论，可 retryOf 续跑）。
+  Future<String> _executeTargets({
+    required String conversationId,
+    required String callId,
+    required List<TriageTarget> targets,
+    required List<String> pendingIds,
+    required String? modelConfigId,
+    bool Function()? isCancelled,
+  }) async {
+    final db = AppDatabase.instance;
+    final originalBatch = targets.first.batchId;
+    bool cancelled() => isCancelled?.call() ?? false;
+    var cancelledMidway = false;
+    final byId = {
+      for (final message in await db.getMessagesByIds(pendingIds))
+        message.id: message,
+    };
     final toEval = <Message>[];
     var junkHits = 0;
     var created = 0;
     var droppedDrafts = 0;
-    final originalBatch = targets.first.batchId;
 
     Future<void> complete(Message message, String priority, String reason,
         [List<TriageTaskDraft> drafts = const []]) async {
       final proposals = <ChangeProposal>[];
-      final messageKey = base64Url.encode(utf8.encode(message.id));
-      void addProposal(String key, String tool, Map<String, dynamic> payload,
-          String summary) {
+      void addProposal(String tool, Map<String, dynamic> payload, String summary) {
         proposals.add(ChangeProposal(
-          id: '${callId}_m${messageKey}_$key',
+          id: triageProposalId(
+              callId: callId,
+              messageId: message.id,
+              tool: tool,
+              payload: payload),
           conversationId: conversationId,
           batchId: originalBatch,
           tool: tool,
@@ -454,17 +584,16 @@ class InboxTriage {
 
       if (priority != message.priority) {
         final suffix = reason.isEmpty ? '' : '（$reason）';
-        addProposal('priority', ToolNames.messageSetPriority,
+        addProposal(ToolNames.messageSetPriority,
             {'messageId': message.id, 'priority': priority},
             '把消息「${message.title}」标为 $priority$suffix');
       }
-      for (var i = 0; i < drafts.length; i++) {
-        final draft = drafts[i];
+      for (final draft in drafts) {
         if (shouldDropTriageTaskDraft(draft)) {
           droppedDrafts++;
           continue;
         }
-        addProposal('task$i', ToolNames.taskCreate, {
+        final payload = <String, dynamic>{
           'title': draft.title,
           if (draft.description != null && draft.description!.isNotEmpty)
             'description': draft.description,
@@ -472,13 +601,15 @@ class InboxTriage {
           if (draft.startAt != null) 'startAt': _fmtLocal(draft.startAt!),
           if (draft.endAt != null) 'endAt': _fmtLocal(draft.endAt!),
           'priority': draft.priority,
-        }, '新建任务「${draft.title}」（来自消息「${message.title}」）');
+        };
+        addProposal(ToolNames.taskCreate, payload,
+            '新建任务「${draft.title}」（来自消息「${message.title}」）');
       }
       created += await db.completeTriageTarget(
           conversationId, callId, message.id, proposals);
     }
 
-    for (final id in missing) {
+    for (final id in pendingIds) {
       final message = byId[id];
       if (message == null) {
         await db.failTriageTarget(conversationId, callId, id, '消息已不存在');
@@ -494,18 +625,30 @@ class InboxTriage {
     }
 
     for (var i = 0; i < toEval.length; i += kTriageBatchSize) {
+      if (cancelled()) {
+        cancelledMidway = true;
+        break;
+      }
       final batch = toEval.skip(i).take(kTriageBatchSize).toList();
       Map<String, TriageEvalResult> results;
       try {
         results = await _evalBatch(batch, modelConfigId);
       } catch (error) {
-        final reason = error is AiException && error.message.startsWith('模型输出')
+        if (cancelled()) {
+          cancelledMidway = true;
+          break;
+        }
+        final reason = error is TriageParseException
             ? '模型输出无法解析'
             : '模型子调用失败（${error.runtimeType}）';
         for (final message in batch) {
           await db.failTriageTarget(conversationId, callId, message.id, reason);
         }
         continue;
+      }
+      if (cancelled()) {
+        cancelledMidway = true;
+        break;
       }
       for (final message in batch) {
         final result = results[message.id];
@@ -528,7 +671,9 @@ class InboxTriage {
     buf.write(created > 0
         ? '。产生 $created 条提案，请到待确认区审批。'
         : '，未产生提案。');
-    if (incomplete > 0) {
+    if (cancelledMidway) {
+      buf.write(' 已取消后续评估：已完成批次的提案保留，未完成消息可用 retryOf 参数继续：$callId。');
+    } else if (incomplete > 0) {
       buf.write(' 如需重试未完成消息，使用 inbox.triage 的 retryOf 参数：$callId。');
     }
     return buf.toString();

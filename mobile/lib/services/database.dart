@@ -264,6 +264,7 @@ class TaskDeletionSnapshot {
 }
 
 typedef TriageTarget = ({
+  String callId,
   String messageId,
   String batchId,
   bool complete,
@@ -2568,21 +2569,34 @@ class AppDatabase {
     return _readTriageTargets(await database, conversationId, callId);
   }
 
+  TriageTarget _triageTargetFromRow(Map<String, Object?> row) => (
+        callId: row['call_id'] as String,
+        messageId: row['message_id'] as String,
+        batchId: row['batch_id'] as String,
+        complete: row['complete'] == 1,
+        failure: row['failure'] as String?,
+      );
+
   Future<List<TriageTarget>> _readTriageTargets(
       DatabaseExecutor db, String conversationId, String callId) async {
     final rows = await db.query('assistant_triage_targets',
         where: 'call_id = ? AND conversation_id = ?',
         whereArgs: [callId, conversationId],
         orderBy: 'position ASC');
-    return [
-      for (final row in rows)
-        (
-          messageId: row['message_id'] as String,
-          batchId: row['batch_id'] as String,
-          complete: row['complete'] == 1,
-          failure: row['failure'] as String?,
-        ),
-    ];
+    return [for (final row in rows) _triageTargetFromRow(row)];
+  }
+
+  /// Q06 阶段 B：某条 assistant 消息（原发调用）尚未得出结论的目标 ——
+  /// `complete=0 AND failure IS NULL` 即崩溃/取消打断后未尝试或未落结论的，
+  /// 按 callId 分组并保持调用内 position 顺序。已记失败的留给显式 retryOf。
+  Future<List<TriageTarget>> getUninterruptedTriageTargetsForBatch(
+      String batchId) async {
+    final db = await database;
+    final rows = await db.query('assistant_triage_targets',
+        where: 'batch_id = ? AND complete = 0 AND failure IS NULL',
+        whereArgs: [batchId],
+        orderBy: 'call_id ASC, position ASC');
+    return [for (final row in rows) _triageTargetFromRow(row)];
   }
 
   Future<List<TriageTarget>> createTriageTargets(String conversationId,
@@ -2627,10 +2641,22 @@ class AppDatabase {
           where: 'call_id = ? AND conversation_id = ? AND message_id = ? AND complete = 0',
           whereArgs: [callId, conversationId, messageId]);
       if (claimed == 0) return 0;
+      // 同 ID 已存在（重放/幂等/与手工预插撞键）→ 跳过，不抛唯一约束；
+      // created 只计实际新增的提案数。传入重复 id 也只保留首个。
+      final seen = <String>{};
+      var inserted = 0;
       for (final proposal in proposals) {
+        if (!seen.add(proposal.id)) continue;
+        final existing = await txn.query('change_proposals',
+            columns: ['id'],
+            where: 'id = ?',
+            whereArgs: [proposal.id],
+            limit: 1);
+        if (existing.isNotEmpty) continue;
         await txn.insert('change_proposals', _proposalToRow(proposal));
+        inserted++;
       }
-      return proposals.length;
+      return inserted;
     });
   }
 

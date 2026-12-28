@@ -76,6 +76,7 @@ class ProposalService {
     required String batchId,
     required ParsedToolBlock block,
     List<String>? selectedMessageIds,
+    bool Function()? isCancelled,
   }) async {
     if (!block.ok) {
       return ProposalValidationFailure(block.parseError ?? '工具块解析失败');
@@ -113,6 +114,7 @@ class ProposalService {
           idPrefix: proposalIdFor(batchId, block.index),
           args: args,
           selectedMessageIds: selectedMessageIds,
+          isCancelled: isCancelled,
         );
         // triage 子提案直接落库（inbox_triage.dart），这里统一发变更通知
         notifyProposalsChanged();

@@ -17,6 +17,7 @@ import 'screenshot_convention.dart';
 import 'think_parser.dart';
 import 'tool_parser.dart';
 import 'tool_spec.dart';
+import 'tools/inbox_triage.dart';
 
 /// 助理回合的流式事件（chat_page 渲染用；proposal_flow_test 也直接驱动它）。
 sealed class AssistantEvent {
@@ -726,6 +727,27 @@ class AssistantService {
       scheduleCheckpoint();
     }
 
+    // Q06 阶段 B：崩溃/取消后先确定性续跑「原发调用」里未结论的 triage 目标
+    // （complete=0 且 failure IS NULL），回注与正常路径同 id/格式的工具消息；
+    // 再进入既有的检查点重发循环（模型不用重放 inbox.triage 工具块）。
+    if (resumed) {
+      final resumedTriages = await InboxTriage.instance.resumeInterruptedForBatch(
+        conversationId: conversation.id,
+        assistantMessageId: assistantMsg.id,
+        isCancelled: () => handle.cancelledByUser,
+      );
+      for (final triage in resumedTriages) {
+        await ProposalExecutor.instance.reportToolMessage(
+          conversation.id,
+          '[inbox.triage] ${triage.summary}',
+          messageId: '${assistantMsg.id}_b${triage.blockIndex}_result',
+        );
+        final next = triage.blockIndex + 1;
+        if (next > nextBlockIndex) nextBlockIndex = next;
+      }
+      if (resumedTriages.isNotEmpty) await writeCheckpoint();
+    }
+
     while (true) {
       final isContinuation = continuationRound > 0 || forceContinuationOnce;
       if (isContinuation) {
@@ -791,6 +813,7 @@ class AssistantService {
           batchId: assistantMsg.id,
           block: block,
           selectedMessageIds: selectedMessageIds,
+          isCancelled: () => handle.cancelledByUser,
         );
         switch (outcome) {
           case ProposalCreated():
