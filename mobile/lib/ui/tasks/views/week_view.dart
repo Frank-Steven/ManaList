@@ -635,7 +635,8 @@ class WeekViewState extends State<WeekView>
               ),
             ),
             if (!hasBlocks)
-              const IgnorePointer(child: _WeekEmptyHint()),
+              IgnorePointer(
+                  child: _WeekEmptyHint(currentWeek: currentWeek)),
           ]),
         ),
       ]);
@@ -824,7 +825,10 @@ class _WeekHeader extends StatelessWidget {
 }
 
 class _WeekEmptyHint extends StatelessWidget {
-  const _WeekEmptyHint();
+  const _WeekEmptyHint({required this.currentWeek});
+
+  /// 当前自然周 →「本周暂无任务」；其它周 →「该周暂无任务」（WV-VIS-08）。
+  final bool currentWeek;
 
   @override
   Widget build(BuildContext context) {
@@ -837,7 +841,7 @@ class _WeekEmptyHint extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         children: [
           Text(
-            '本周暂无任务',
+            currentWeek ? '本周暂无任务' : '该周暂无任务',
             style: AppText.bodyLarge(cs.onSurfaceVariant)
                 .copyWith(fontWeight: FontWeight.w500),
           ),

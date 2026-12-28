@@ -307,21 +307,36 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('WeekView 空周：表头/时间轴保留 + 空态文案（长按仍可用）', (tester) async {
+  testWidgets('WeekView 空周：非当前周「该周暂无任务」→ 切回本周「本周暂无任务」，表头/时间轴保留（长按仍可用）',
+      (tester) async {
+    final currentWeekStart = weekStartFor(DateTime.now());
+    final lastWeekStart = addLocalDays(currentWeekStart, -7);
     await tester.pumpWidget(MaterialApp(
       home: Scaffold(
-        body: _WeekHarness(tasks: const [], initialWeek: fixedWeekStart),
+        body: _WeekHarness(tasks: const [], initialWeek: lastWeekStart),
       ),
     ));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 80));
-    expect(find.text('本周暂无任务'), findsOneWidget);
+    expect(isCurrentWeek(lastWeekStart), isFalse,
+        reason: '上周必须确定性为非当前周');
+    expect(find.text('该周暂无任务'), findsOneWidget);
+    expect(find.text('本周暂无任务'), findsNothing);
     expect(find.text('长按空白格新建'), findsOneWidget);
     for (final wd in ['周一', '周二', '周三', '周四', '周五', '周六', '周日']) {
       expect(find.text(wd), findsOneWidget);
     }
     expect(find.text('00:00'), findsOneWidget);
     expect(find.text('24:00'), findsOneWidget);
+
+    // 切回当前自然周：空态第一行文案变为「本周暂无任务」（确定性覆盖当前周）。
+    tester
+        .state<WeekViewState>(find.byType(WeekView))
+        .scrollTo(currentWeekStart, keepScroll: true);
+    await tester.pump();
+    expect(find.text('本周暂无任务'), findsOneWidget);
+    expect(find.text('该周暂无任务'), findsNothing);
+    expect(find.text('长按空白格新建'), findsOneWidget);
 
     final harness = tester.state<_WeekHarnessState>(find.byType(_WeekHarness));
     final rect = tester.getRect(find.byType(WeekView));
@@ -599,7 +614,10 @@ void main() {
       await tester.pumpWidget(const MaterialApp(
           home: Scaffold(body: TaskScheduleView(granularity: 4))));
       await settle(tester);
+      // 宿主空周默认落在当前自然周（WeekView initialWeek=null → now）→ 本周文案。
+      expect(find.text('本周'), findsOneWidget, reason: '期标题「本周」徽标确认当前周');
       expect(find.text('本周暂无任务'), findsOneWidget);
+      expect(find.text('该周暂无任务'), findsNothing);
       expect(find.text('长按空白格新建'), findsOneWidget);
       expect(find.text('任务'), findsOneWidget);
       expect(find.text('0'), findsOneWidget);
