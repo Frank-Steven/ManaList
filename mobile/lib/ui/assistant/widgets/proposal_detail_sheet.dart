@@ -531,6 +531,8 @@ class _ProposalDetailSheetState extends State<ProposalDetailSheet> {
                   Expanded(
                     child: Text(
                       '原始 payload / 技术信息',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         fontSize: 14,
                         fontWeight: FontWeight.w500,
@@ -539,15 +541,15 @@ class _ProposalDetailSheetState extends State<ProposalDetailSheet> {
                     ),
                   ),
                   const SizedBox(width: AppSpacing.sm),
-                  Flexible(
-                    child: Text(
-                      tag,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      textAlign: TextAlign.end,
-                      style: TextStyle(
-                          fontSize: 10, color: cs.onSurfaceVariant),
-                    ),
+                  // WV-F19-01：tag 取自然宽（不再与标题各分一半 flex），
+                  // 标题拿剩余宽 → 1.0 单行完整、tag 贴右；1.3 空间不足时
+                  // 标题单行省略而不是折出孤字。
+                  Text(
+                    tag,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    textAlign: TextAlign.end,
+                    style: TextStyle(fontSize: 10, color: cs.onSurfaceVariant),
                   ),
                 ],
               ),
