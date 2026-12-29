@@ -47,6 +47,11 @@ class ProposalCard extends StatefulWidget {
   /// 展开式卡片（见类注释）；仅 full 密度 + pending 状态生效。
   final bool expandable;
 
+  /// 点击卡片主体（图标/摘要/meta/diff）的回调（F19：打开只读详情抽屉）。
+  /// 仅 full 密度生效；默认 null，tray/chat 等既有调用方外观与行为不变。
+  /// 「通过/拒绝/撤销/重新提交」按钮保留各自命中，不会触发它。
+  final VoidCallback? onTap;
+
   const ProposalCard({
     super.key,
     required this.proposal,
@@ -57,18 +62,11 @@ class ProposalCard extends StatefulWidget {
     this.onResubmit,
     this.onGoToApprovals,
     this.expandable = false,
+    this.onTap,
   });
 
-  @override
-  State<ProposalCard> createState() => _ProposalCardState();
-}
-
-class _ProposalCardState extends State<ProposalCard> {
-  bool _open = false;
-
-  bool get _pending => widget.proposal.status == ProposalStatus.pending;
-
-  /// 状态标（图标 + 文案 + 语义色），§7 唯一事实源。
+  /// 状态标（图标 + 文案 + 语义色），唯一事实源：卡片徽标、详情徽标、
+  /// 处理结果左边条、历史状态 chip 都调用它，不得另写状态映射。
   static (IconData, String, Color) statusVisual(ColorScheme cs, String status) =>
       switch (status) {
         ProposalStatus.pending => (
@@ -91,7 +89,8 @@ class _ProposalCardState extends State<ProposalCard> {
         _ => (Icons.hourglass_top, status, cs.onSurfaceVariant),
       };
 
-  static IconData _toolIcon(String tool) =>
+  /// 工具类别图标，唯一事实源：卡片图标与详情工具行共用。
+  static IconData toolIcon(String tool) =>
       switch (ProposalService.toolCategory(tool)) {
         'task' => Icons.task_alt,
         'note' => Icons.note_alt_outlined,
@@ -100,8 +99,18 @@ class _ProposalCardState extends State<ProposalCard> {
         _ => Icons.build_outlined,
       };
 
+  @override
+  State<ProposalCard> createState() => _ProposalCardState();
+}
+
+class _ProposalCardState extends State<ProposalCard> {
+  bool _open = false;
+
+  bool get _pending => widget.proposal.status == ProposalStatus.pending;
+
   Widget _statusBadge(ColorScheme cs) {
-    final (icon, label, color) = statusVisual(cs, widget.proposal.status);
+    final (icon, label, color) =
+        ProposalCard.statusVisual(cs, widget.proposal.status);
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -116,8 +125,7 @@ class _ProposalCardState extends State<ProposalCard> {
   List<MapEntry<String, String>> _diffEntries() {
     final entries = <MapEntry<String, String>>[];
     for (final e in widget.proposal.payload.entries) {
-      if (e.key.startsWith('_')) continue;
-      if (e.key == 'base') continue; // crdt base 版本快照，非展示内容
+      if (isInternalProposalField(e.key)) continue;
       final v = e.value;
       entries.add(MapEntry(e.key, v is String ? v : jsonEncode(v)));
       if (entries.length >= 4) break;
@@ -143,7 +151,7 @@ class _ProposalCardState extends State<ProposalCard> {
     final proposal = widget.proposal;
     return ListTile(
       dense: true,
-      leading: Icon(_toolIcon(proposal.tool), size: 20),
+      leading: Icon(ProposalCard.toolIcon(proposal.tool), size: 20),
       title: Text(proposal.summary,
           maxLines: 2,
           overflow: TextOverflow.ellipsis,
@@ -171,7 +179,9 @@ class _ProposalCardState extends State<ProposalCard> {
   }
 
   /// 副信息行：类别 · 工具名 · 状态标（full 与展开式共用）。
-  Widget _metaRow(ColorScheme cs) {
+  /// [showChevron] 仅 full 卡 onTap!=null 时传 true：16dp 箭头在状态徽标后，
+  /// 不占摘要/字段列宽度，不单独成为点击目标（整卡主体 InkWell 为命中区）。
+  Widget _metaRow(ColorScheme cs, {bool showChevron = false}) {
     final proposal = widget.proposal;
     final category =
         kToolCategoryLabels[ProposalService.toolCategory(proposal.tool)] ??
@@ -185,6 +195,13 @@ class _ProposalCardState extends State<ProposalCard> {
               style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant)),
         ),
         _statusBadge(cs),
+        if (showChevron) ...[
+          const SizedBox(width: 2),
+          ExcludeSemantics(
+            child: Icon(Icons.chevron_right,
+                size: 16, color: cs.onSurfaceVariant),
+          ),
+        ],
       ],
     );
   }
@@ -262,7 +279,7 @@ class _ProposalCardState extends State<ProposalCard> {
             padding: const EdgeInsets.fromLTRB(12, 6, 4, 6),
             child: Row(
               children: [
-                Icon(_toolIcon(proposal.tool),
+                Icon(ProposalCard.toolIcon(proposal.tool),
                     size: 20, color: cs.onSurfaceVariant),
                 const SizedBox(width: 8),
                 Expanded(
@@ -310,11 +327,12 @@ class _ProposalCardState extends State<ProposalCard> {
 
   Widget _buildFull(ColorScheme cs) {
     final proposal = widget.proposal;
-    return Padding(
+    final content = Padding(
       padding: const EdgeInsets.fromLTRB(12, 8, 4, 8),
       child: Row(
         children: [
-          Icon(_toolIcon(proposal.tool), size: 20, color: cs.onSurfaceVariant),
+          Icon(ProposalCard.toolIcon(proposal.tool),
+              size: 20, color: cs.onSurfaceVariant),
           const SizedBox(width: 8),
           Expanded(
             child: Column(
@@ -323,13 +341,23 @@ class _ProposalCardState extends State<ProposalCard> {
                 Text(proposal.summary,
                     maxLines: 2, overflow: TextOverflow.ellipsis),
                 const SizedBox(height: 2),
-                _metaRow(cs),
+                _metaRow(cs, showChevron: widget.onTap != null),
                 _diffColumn(cs),
               ],
             ),
           ),
           if (_actionWidget() case final action?) action,
         ],
+      ),
+    );
+    if (widget.onTap == null) return content;
+    return Semantics(
+      button: true,
+      label: '查看提案详情：${proposal.summary}',
+      child: InkWell(
+        onTap: widget.onTap,
+        borderRadius: BorderRadius.circular(12),
+        child: content,
       ),
     );
   }

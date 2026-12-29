@@ -12,6 +12,7 @@ void main() {
           {String? batchId,
           String? conversationId = 'c1',
           int createdAt = 1000,
+          String status = ProposalStatus.pending,
           Map<String, dynamic> payload = const {}}) =>
       ChangeProposal(
         id: id,
@@ -20,6 +21,7 @@ void main() {
         tool: tool,
         summary: id,
         payload: payload,
+        status: status,
         createdAt: createdAt,
       );
 
@@ -92,6 +94,92 @@ void main() {
       expect(ProposalService.defaultSelected(p('n', 'note.append')), isFalse);
       expect(
           ProposalService.defaultSelected(p('a', 'anchor.create')), isFalse);
+    });
+  });
+
+  // ===
+  // F19：历史状态过滤 / 内部字段判定（纯函数）
+  // ===
+
+  group('历史状态过滤（F19）', () {
+    test('kHistoryStatusFilters 顺序 = 已生效/已拒绝/失败/已被覆盖，无 pending/approved', () {
+      expect(kHistoryStatusFilters, [
+        ProposalStatus.applied,
+        ProposalStatus.rejected,
+        ProposalStatus.failed,
+        ProposalStatus.superseded,
+      ]);
+      expect(kHistoryStatusFilters, isNot(contains(ProposalStatus.pending)));
+      expect(kHistoryStatusFilters, isNot(contains(ProposalStatus.approved)));
+    });
+
+    test('filterByHistoryStatus：null 全部（含 approved/unknown）保序；各状态只留对应；无匹配空', () {
+      final history = [
+        p('h-applied', 'task.create', status: ProposalStatus.applied, createdAt: 5),
+        p('h-approved', 'task.create', status: ProposalStatus.approved, createdAt: 4),
+        p('h-unknown', 'task.create', status: 'archived_legacy', createdAt: 3),
+        p('h-rejected', 'note.create', status: ProposalStatus.rejected, createdAt: 2),
+        p('h-failed', 'task.update', status: ProposalStatus.failed, createdAt: 1),
+        p('h-superseded', 'task.update', status: ProposalStatus.superseded, createdAt: 6),
+        p('h-applied-2', 'note.append', status: ProposalStatus.applied, createdAt: 7),
+      ];
+      expect(filterByHistoryStatus(history, null), same(history),
+          reason: 'null → 原列表（全部）含 approved/未知，不丢');
+      expect(filterByHistoryStatus(history, null).map((x) => x.id),
+          ['h-applied', 'h-approved', 'h-unknown', 'h-rejected', 'h-failed', 'h-superseded', 'h-applied-2']);
+      expect(filterByHistoryStatus(history, ProposalStatus.applied).map((x) => x.id),
+          ['h-applied', 'h-applied-2'], reason: '只留对应状态，保持输入顺序');
+      expect(filterByHistoryStatus(history, ProposalStatus.rejected).map((x) => x.id),
+          ['h-rejected']);
+      expect(filterByHistoryStatus(history, ProposalStatus.failed).map((x) => x.id),
+          ['h-failed']);
+      expect(filterByHistoryStatus(history, ProposalStatus.superseded).map((x) => x.id),
+          ['h-superseded']);
+      expect(filterByHistoryStatus(history, ProposalStatus.pending), isEmpty);
+      expect(filterByHistoryStatus(history, 'no-such-status'), isEmpty);
+      expect(filterByHistoryStatus(const [], ProposalStatus.applied), isEmpty);
+    });
+
+    test('countHistoryByStatus 单遍统计四状态；全部含 approved/未知不计入四项', () {
+      final history = [
+        p('a1', 'task.create', status: ProposalStatus.applied),
+        p('a2', 'task.create', status: ProposalStatus.applied),
+        p('r1', 'task.create', status: ProposalStatus.rejected),
+        p('f1', 'task.create', status: ProposalStatus.failed),
+        p('s1', 'task.create', status: ProposalStatus.superseded),
+        p('approved', 'task.create', status: ProposalStatus.approved),
+        p('unknown', 'task.create', status: 'archived_legacy'),
+      ];
+      final counts = countHistoryByStatus(history);
+      expect(counts, {
+        ProposalStatus.applied: 2,
+        ProposalStatus.rejected: 1,
+        ProposalStatus.failed: 1,
+        ProposalStatus.superseded: 1,
+      });
+      expect(counts.containsKey(ProposalStatus.pending), isFalse);
+      expect(counts.containsKey(ProposalStatus.approved), isFalse);
+      expect(history.length, 7, reason: '全部 = _history.length（含 approved/未知）');
+      expect(countHistoryByStatus(const []), {
+        ProposalStatus.applied: 0,
+        ProposalStatus.rejected: 0,
+        ProposalStatus.failed: 0,
+        ProposalStatus.superseded: 0,
+      });
+    });
+  });
+
+  group('内部字段判定（F19 唯一规则）', () {
+    test('base/_undo/任意 _ 前缀为内部字段；普通业务键不是', () {
+      expect(isInternalProposalField('base'), isTrue);
+      expect(isInternalProposalField('_undo'), isTrue);
+      expect(isInternalProposalField('_x'), isTrue);
+      expect(isInternalProposalField('_'), isTrue);
+      expect(isInternalProposalField('title'), isFalse);
+      expect(isInternalProposalField('description'), isFalse);
+      expect(isInternalProposalField('startAt'), isFalse);
+      expect(isInternalProposalField(''), isFalse);
+      expect(isInternalProposalField('my_base'), isFalse);
     });
   });
 }

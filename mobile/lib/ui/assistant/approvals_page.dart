@@ -7,6 +7,7 @@ import '../../services/assistant/proposal_executor.dart';
 import '../../services/assistant/proposal_service.dart';
 import '../../services/database.dart';
 import 'widgets/proposal_card.dart';
+import 'widgets/proposal_detail_sheet.dart';
 
 /// 待确认区（design-v3 §5.1、details §3）：
 /// pending 提案按 batch 分组（可折叠、组头全选/清空、工具类型过滤 chip），
@@ -31,6 +32,8 @@ class _ApprovalsPageState extends State<ApprovalsPage> {
   final Set<String> _collapsed = {};
   String? _categoryFilter;
   bool _historyExpanded = false;
+  /// 历史状态筛选（仅内存；null=全部）。不随 _reload 重置，页面重建才回默认。
+  String? _historyStatusFilter;
   bool _busy = false;
 
   @override
@@ -184,41 +187,77 @@ class _ApprovalsPageState extends State<ApprovalsPage> {
           SnackBar(content: Text(text), duration: const Duration(seconds: 2)));
   }
 
+  /// 来源标题（组头与详情共用同一 fallback：null→未知来源，查不到→已删除对话）。
+  String _sourceTitleOf(String? conversationId) {
+    if (conversationId == null) return '未知来源';
+    return _conversationTitles[conversationId] ?? '已删除对话';
+  }
+
   /// 组头文案：对话标题 + **当前可见**提案数（B16 残余修复）。
   ///
   /// [visibleCount] 必须是 filterByCategory 之后的集合大小：筛选后组头数字要与
   /// 实际显示的行数一致，否则会出现「组头写 3 项、下面只列出 1 条」的脱节。
   /// 无筛选时 visibleCount == g.proposals.length，显示与原来完全相同。
-  String _groupTitle(ProposalBatch g, int visibleCount) {
-    final convTitle = g.conversationId != null
-        ? _conversationTitles[g.conversationId] ?? '已删除对话'
-        : '未知来源';
-    return '$convTitle · $visibleCount 项';
+  String _groupTitle(ProposalBatch g, int visibleCount) =>
+      '${_sourceTitleOf(g.conversationId)} · $visibleCount 项';
+
+  /// F19：打开只读提案详情抽屉（不写状态；快照/来源与组头共用同一 fallback）。
+  Future<void> _openDetail(ChangeProposal p) async {
+    await showProposalDetail(
+      context,
+      proposal: p,
+      sourceTitle: _sourceTitleOf(p.conversationId),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final groups = groupProposalsByBatch(_pending);
+    final counts = countHistoryByStatus(_history);
+    final filteredHistory =
+        filterByHistoryStatus(_history, _historyStatusFilter);
+    final showHistoryList = _history.isNotEmpty &&
+        _historyExpanded &&
+        filteredHistory.isNotEmpty;
     return Scaffold(
       appBar: AppBar(title: Text('待确认区（${_pending.length}）')),
       body: Column(
         children: [
           _buildFilterChips(cs),
           Expanded(
-            child: ListView(
-              padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
-              children: [
-                if (groups.isEmpty)
-                  Padding(
-                    padding: const EdgeInsets.all(32),
-                    child: Center(
-                      child: Text('没有待审批的提案',
-                          style: TextStyle(color: cs.onSurfaceVariant)),
+            // F19：历史卡片用 SliverList.builder 原生懒构建（首屏只建可见+cacheExtent）；
+            // pending/组头/筛选行仍按原 ListView 内容语义构建（数量本就有上限）。
+            child: CustomScrollView(
+              slivers: [
+                SliverPadding(
+                  padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
+                  sliver: SliverList(
+                    delegate: SliverChildListDelegate([
+                      if (groups.isEmpty)
+                        Padding(
+                          padding: const EdgeInsets.all(32),
+                          child: Center(
+                            child: Text('没有待审批的提案',
+                                style: TextStyle(color: cs.onSurfaceVariant)),
+                          ),
+                        ),
+                      for (final g in groups) ..._buildGroup(g, cs),
+                      ..._buildHistoryControls(
+                          cs, filteredHistory, counts),
+                    ]),
+                  ),
+                ),
+                if (showHistoryList)
+                  SliverPadding(
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    sliver: SliverList.builder(
+                      itemCount: filteredHistory.length,
+                      itemBuilder: (context, index) =>
+                          _buildHistoryCard(filteredHistory[index]),
                     ),
                   ),
-                for (final g in groups) ..._buildGroup(g, cs),
-                _buildHistory(),
+                const SliverToBoxAdapter(child: SizedBox(height: 12)),
               ],
             ),
           ),
@@ -335,38 +374,122 @@ class _ApprovalsPageState extends State<ApprovalsPage> {
             density: ProposalCardDensity.full,
             onApprove: _busy ? null : () => _approve(p),
             onReject: _busy ? null : () => _reject(p),
+            onTap: () => _openDetail(p),
           ),
         ),
       ],
     );
   }
 
-  Widget _buildHistory() {
-    if (_history.isEmpty) return const SizedBox.shrink();
-    return Column(
-      children: [
-        ListTile(
-          dense: true,
-          leading: Icon(
-              _historyExpanded ? Icons.expand_less : Icons.expand_more,
-              size: 20),
-          title: Text('历史（${_history.length}）'),
-          onTap: () =>
-              setState(() => _historyExpanded = !_historyExpanded),
-        ),
-        if (_historyExpanded)
-          for (final p in _history)
-            ProposalCard(
-              proposal: p,
-              density: ProposalCardDensity.full,
-              onUndo: p.status == ProposalStatus.applied && !_busy
-                  ? () => _undo(p)
-                  : null,
-              onResubmit: p.status == ProposalStatus.superseded && !_busy
-                  ? () => _resubmit(p)
-                  : null,
-            ),
+  /// F19：历史头（展开/收起）+ 展开后的状态筛选行 / 过滤空态。历史为空整段隐藏。
+  /// 历史卡列表本身在 build 的 SliverList.builder 懒构建，不在本方法里 for 全量。
+  List<Widget> _buildHistoryControls(ColorScheme cs,
+      List<ChangeProposal> filteredHistory, Map<String, int> counts) {
+    if (_history.isEmpty) return const [];
+    return [
+      ListTile(
+        dense: true,
+        leading: Icon(
+            _historyExpanded ? Icons.expand_less : Icons.expand_more,
+            size: 20),
+        title: Text('历史（${_history.length}）'),
+        onTap: () => setState(() => _historyExpanded = !_historyExpanded),
+      ),
+      if (_historyExpanded) ...[
+        _buildHistoryFilterChips(cs, counts),
+        if (filteredHistory.isEmpty) _buildHistoryEmptyState(cs),
       ],
+    ];
+  }
+
+  /// 历史状态 FilterChip 行（全部/已生效/已拒绝/失败/已被覆盖 + 计数）。
+  /// 仅内部浏览态：只读、不受 _busy 禁用；标签文案唯一来源 ProposalCard.statusVisual。
+  Widget _buildHistoryFilterChips(
+      ColorScheme cs, Map<String, int> counts) {
+    return SizedBox(
+      key: const ValueKey('history-status-filter-chips'),
+      height: 48,
+      child: ListView.separated(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(vertical: 8),
+        itemCount: kHistoryStatusFilters.length + 1,
+        separatorBuilder: (_, __) => const SizedBox(width: 8),
+        itemBuilder: (context, index) {
+          final String? status =
+              index == 0 ? null : kHistoryStatusFilters[index - 1];
+          final String label = status == null
+              ? '全部'
+              : ProposalCard.statusVisual(cs, status).$2;
+          final int count =
+              status == null ? _history.length : (counts[status] ?? 0);
+          final selected = status == null
+              ? _historyStatusFilter == null
+              : _historyStatusFilter == status;
+          final fg = selected ? cs.onSecondaryContainer : cs.onSurfaceVariant;
+          return FilterChip(
+            label: Text(
+              '$label $count',
+              style: TextStyle(
+                fontSize: 14,
+                fontWeight: FontWeight.w500,
+                color: fg,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+            selected: selected,
+            onSelected: (_) => _onHistoryStatusFilter(status),
+            selectedColor: cs.secondaryContainer,
+            backgroundColor: cs.surface,
+            checkmarkColor: cs.onSecondaryContainer,
+            side: BorderSide(
+                color: selected ? Colors.transparent : cs.outline),
+            shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(8)),
+          );
+        },
+      ),
+    );
+  }
+
+  void _onHistoryStatusFilter(String? status) {
+    setState(() {
+      _historyStatusFilter =
+          status == null || _historyStatusFilter == status ? null : status;
+    });
+  }
+
+  Widget _buildHistoryEmptyState(ColorScheme cs) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 24, horizontal: 16),
+      child: Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text('该状态下暂无提案',
+                style: TextStyle(color: cs.onSurfaceVariant)),
+            const SizedBox(height: 4),
+            TextButton(
+              onPressed: () => setState(() => _historyStatusFilter = null),
+              child: const Text('查看全部'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// 历史卡片（懒构建 itemBuilder 调用）：回调绑定当前条 p，不依赖列表下标。
+  Widget _buildHistoryCard(ChangeProposal p) {
+    return ProposalCard(
+      proposal: p,
+      density: ProposalCardDensity.full,
+      onUndo: p.status == ProposalStatus.applied && !_busy
+          ? () => _undo(p)
+          : null,
+      onResubmit: p.status == ProposalStatus.superseded && !_busy
+          ? () => _resubmit(p)
+          : null,
+      onTap: () => _openDetail(p),
     );
   }
 
